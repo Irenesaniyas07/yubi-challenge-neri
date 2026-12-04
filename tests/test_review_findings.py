@@ -159,3 +159,62 @@ def test_conflict_resolution_is_order_independent(pack):
     a = [verdict_to_dict(v) for v in Engine(pack).run([x, y]).verdicts]
     b = [verdict_to_dict(v) for v in Engine(pack).run([y, x]).verdicts]
     assert a == b
+
+
+# ---------------------------------------------------------------- second review
+
+@pytest.mark.parametrize("mutate", [
+    lambda R: R["R1"].update(lender_types=["OTHER_BANK"]),
+    lambda R: R["R1"].update(effective_from="2099-01-01"),
+    lambda R: R["S1"].update(severity="LOW"),
+    lambda R: R["S1"].update(directions=["INBOUND"]),
+    lambda R: R["R8"]["params"].update(max_per_24h=10000),
+    lambda R: R["R1"]["params"].update(end="21:00"),
+    lambda R: R["S3"]["params"].update(closure_allowed=True),
+    lambda R: R["P1"]["params"].update(suppression_days=0),
+])
+def test_rule_pack_cannot_weaken_scope_severity_or_bounds(mutate):
+    raw = _raw()
+    mutate({r["id"]: r for r in raw["rules"]})
+    with pytest.raises(RulePackError):
+        load_rule_pack(raw)
+
+
+def test_rule_pack_may_tighten_within_bounds():
+    raw = _raw()
+    R = {r["id"]: r for r in raw["rules"]}
+    R["R1"]["params"].update(start="09:00", end="18:00")
+    R["R8"]["params"].update(max_per_24h=2)
+    R["S1"]["severity"] = "CRITICAL"
+    load_rule_pack(raw)
+
+
+def test_global_asr_threshold_cannot_disable_fail_closed():
+    raw = _raw()
+    raw["min_asr_conf"] = 0.0
+    with pytest.raises(RulePackError):
+        load_rule_pack(raw)
+
+
+def test_replay_across_runs_is_idempotent(pack):
+    call = clean_call(call_id="same")
+    state = None
+    for _ in range(5):
+        eng = Engine(pack, history=CrossCallStore.from_json(state) if state else None)
+        rep = eng.run([call])
+        state = json.loads(json.dumps(eng.history.to_json()))
+    assert rep.verdicts == [] and rep.duplicates_skipped == 1
+    assert len(state["outbound"]) == 1 and len(next(iter(state["outbound"].values()))) == 1
+
+
+def test_changed_content_in_later_run_is_a_conflict(pack):
+    eng = Engine(pack)
+    eng.run([clean_call(call_id="c")])
+    rep = Engine(pack, history=CrossCallStore.from_json(eng.history.to_json())).run(
+        [clean_call(call_id="c", borrower_id="Bx")])
+    assert rep.verdicts == [] and rep.conflicts == ["c"]
+
+
+def test_missing_lender_id_makes_history_rules_unverifiable(evaluate):
+    res, _ = evaluate(clean_call(lender_id=""))
+    assert res["R8"].verdict.value == "UNVERIFIABLE" and res["P1"].verdict.value == "UNVERIFIABLE"

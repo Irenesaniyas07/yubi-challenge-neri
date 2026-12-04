@@ -46,7 +46,7 @@ class Engine:
         self.pack = pack
         self.audit = audit
         self.history = history if history is not None else CrossCallStore()
-        self._seen: dict[str, str] = {}
+        self._seen = self.history.seen  # shared with --state, so replays across runs are skipped too
         self._reg_tz = ZoneInfo(pack.regulator_tz)
 
     # -------------------------------------------------------------- single rule

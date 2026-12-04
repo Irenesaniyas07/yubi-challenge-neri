@@ -103,7 +103,9 @@ These are the guarantees the tests must prove under stress. They matter as much 
 
 **Routing:** NeRi emits status, severity and evidence per call. Sending CRITICAL to compliance or REVIEW to a human queue is done by downstream integrations, which are outside v0.1.
 
-**Cross-call state (R8, P1):** history is keyed by `(lender_id, borrower_id)`, since borrower ids are only unique within a lender. It persists between runs with `evaluate --state <file>`, so a 7-day window or a stop request survives across daily batches. Without `--state`, each run starts with empty history.
+**Rule-pack integrity:** a code-level manifest (`rulepack.py`) fixes each rule's basis, enforcement, minimum severity, lender and direction scope, and effective date. The rule pack may only tune parameters within bounds (e.g. R1's window can be narrowed, never widened; R8 caps 1–10/day; `S3.closure_allowed` must be false; `min_asr_conf` 0.3–0.99) and disable CONFIGURABLE rules. Anything else fails to load.
+
+**Cross-call state (R8, P1):** history is keyed by `(lender_id, borrower_id)`, since borrower ids are only unique within a lender. It persists between runs with `evaluate --state <file>`, together with an **idempotency ledger** of `(call_id, content_hash)`: a call replayed in a later run is skipped (no second verdict, no second count), and a changed version is reported as a conflict. Without `--state`, each run starts empty.
 
 **Deployment requirements (not implemented in v0.1):** call-flow events (verification, handoff) are trusted as given; production needs them signed or delivered over an authenticated channel from the voice platform. `call_id`, `borrower_id` and `lender_id` are written to verdicts and the audit log, so they must be pseudonymous identifiers, not phone numbers or account numbers.
 
@@ -133,7 +135,7 @@ These are the guarantees the tests must prove under stress. They matter as much 
 }
 ```
 
-Cross-call rules (R8, P1) read a per-borrower history store keyed by `borrower_id`.
+Cross-call rules (R8, P1) read a history store keyed by `(lender_id, borrower_id)`; a call without `lender_id` gets `UNVERIFIABLE` for both.
 
 ---
 

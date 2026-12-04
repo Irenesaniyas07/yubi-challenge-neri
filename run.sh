@@ -8,6 +8,7 @@ echo "== [1/4] invariant test suite"
 python -m pytest -q
 
 echo "== [2/4] evaluate data/sample_calls.json"
+rm -f out/state.json  # demo run starts from empty history; real runs keep --state between batches
 python -m neri.cli evaluate --calls data/sample_calls.json --out out --fresh-audit --state out/state.json
 
 echo "== [3/4] verify tamper-evident audit log"

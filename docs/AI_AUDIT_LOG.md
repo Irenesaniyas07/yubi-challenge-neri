@@ -61,3 +61,12 @@
 - **Fix:** a code-level rule manifest (configuration can tune but not remove or weaken rules); `--state` persistence; `(lender_id, borrower_id)` keys; the audit chain is extended by default, with a checkpoint exported and `verify --entries --head`; an `in_default` field and scope setting; P1 documented as N-day suppression, with low-ASR stop requests going to REVIEW; strict ingest validation plus a per-rule crash guard; every trigger checked; smallest-hash conflict resolution. One regression test per finding in `tests/test_review_findings.py`.
 - **Lesson:** documentation was ahead of the code in several places. The review compared claims against behaviour, not against other documentation, and that is what caught it.
 - **Follow-on bug caught by the benchmark:** after history was scoped per lender, R8 recall on synthetic data dropped to 0.07. The engine was right; the generator was wrong. It gave a borrower a random lender on every call, and its ground-truth oracle grouped calls by `borrower_id` alone. The generator now assigns each borrower one lender, and the oracle uses the same `(lender_id, borrower_id)` key.
+
+### 10. A second review found the first fixes were incomplete
+- **How found:** a second independent review of `cb090bf`, again with every finding reproduced before any change.
+- **What was still wrong (AI-generated in the first round of fixes):**
+  - the rule manifest protected only basis and enforcement, so a rule pack could still move R1 to another lender type, push its effective date to 2099, drop S1 to LOW severity, set R8's cap to 10,000 a day, or set `min_asr_conf` to 0, which silently disabled fail-closed
+  - `--state` saved call history but not the set of calls already processed, so replaying the same call in four separate runs counted it four times and produced a false R8 violation
+  - calls with no `lender_id` all shared one history namespace
+- **Fix:** the manifest now fixes scope, minimum severity and effective dates, and validates every parameter against bounds (windows can only narrow; caps are capped). `--state` carries an idempotency ledger of `(call_id, content_hash)`. R8 and P1 are UNVERIFIABLE without a `lender_id`. 13 new tests in `tests/test_review_findings.py`.
+- **Lesson:** "the config can't weaken a rule" has to be checked against every field that decides whether a rule runs, not just the field I thought of first.

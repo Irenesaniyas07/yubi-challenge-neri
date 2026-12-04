@@ -55,14 +55,16 @@ class CrossCallStore:
     def __init__(self) -> None:
         self.outbound: dict[tuple[str, str], list[tuple[datetime, str]]] = {}
         self.stops: dict[tuple[str, str], list[tuple[datetime, str, bool]]] = {}
+        # idempotency ledger: call key -> content hash of the version that was evaluated (E2 across runs)
+        self.seen: dict[str, str] = {}
 
     @staticmethod
     def key(call) -> tuple[str, str]:
         return (call.lender_id, call.borrower_id)
 
     def record(self, call, stop: tuple[datetime, bool] | None) -> None:
-        if call.call_start is None:
-            return
+        if call.call_start is None or not call.lender_id:
+            return  # no time or no lender: cannot be placed in any lender's history
         k = self.key(call)
         if call.direction.value == "OUTBOUND":
             self.outbound.setdefault(k, []).append((call.call_start, call.call_id))
@@ -75,6 +77,7 @@ class CrossCallStore:
             "version": 1,
             "outbound": {enc(k): [[t.isoformat(), c] for t, c in sorted(v)] for k, v in sorted(self.outbound.items())},
             "stops": {enc(k): [[t.isoformat(), c, ok] for t, c, ok in sorted(v)] for k, v in sorted(self.stops.items())},
+            "seen": dict(sorted(self.seen.items())),
         }
 
     @classmethod
@@ -85,6 +88,7 @@ class CrossCallStore:
             st.outbound[dec(k)] = [(datetime.fromisoformat(t), c) for t, c in rows]
         for k, rows in data.get("stops", {}).items():
             st.stops[dec(k)] = [(datetime.fromisoformat(t), c, bool(ok)) for t, c, ok in rows]
+        st.seen = dict(data.get("seen", {}))
         return st
 
 
@@ -92,6 +96,8 @@ def r8_excessive_calling(ctx: Ctx) -> Outcome:
     c = ctx.call
     if c.call_start is None:
         return Outcome(Verdict.UNVERIFIABLE, reason="missing call_start")
+    if not c.lender_id:
+        return Outcome(Verdict.UNVERIFIABLE, reason="missing lender_id: call history is per lender")
     prior = ctx.history.outbound.get(ctx.history.key(c), [])
     day = [cid for ts, cid in prior if c.call_start - timedelta(hours=24) < ts <= c.call_start] + [c.call_id]
     week = [cid for ts, cid in prior if c.call_start - timedelta(days=7) < ts <= c.call_start] + [c.call_id]
@@ -108,6 +114,8 @@ def p1_stop_calling(ctx: Ctx) -> Outcome:
     c = ctx.call
     if c.call_start is None:
         return Outcome(Verdict.UNVERIFIABLE, reason="missing call_start")
+    if not c.lender_id:
+        return Outcome(Verdict.UNVERIFIABLE, reason="missing lender_id: call history is per lender")
     horizon = timedelta(days=ctx.p["suppression_days"])
     uncertain = None
     for ts, cid, confident in ctx.history.stops.get(ctx.history.key(c), []):

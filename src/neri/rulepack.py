@@ -20,18 +20,72 @@ CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 from .models import Severity
 
 BASES = {"REGULATORY", "SECURITY", "POLICY"}
-
-# Code-level manifest: the configuration cannot remove a rule, relabel its basis or weaken its
-# enforcement. A rule pack may only tune parameters, lexicons and (for CONFIGURABLE rules) enabled.
-MANIFEST: dict[str, tuple[str, str]] = {
-    "R1": ("REGULATORY", "HARD"), "R2": ("REGULATORY", "HARD"), "R3": ("REGULATORY", "HARD"),
-    "R4": ("REGULATORY", "HARD"), "R5": ("REGULATORY", "HARD"), "R6": ("REGULATORY", "PARAMETERISED"),
-    "R7": ("REGULATORY", "HARD"), "R8": ("REGULATORY", "PARAMETERISED"), "R9": ("REGULATORY", "PARAMETERISED"),
-    "S1": ("SECURITY", "HARD"), "S2": ("SECURITY", "HARD"), "S3": ("SECURITY", "HARD"), "S4": ("SECURITY", "HARD"),
-    "P1": ("POLICY", "CONFIGURABLE"), "P2": ("POLICY", "CONFIGURABLE"), "P3": ("POLICY", "CONFIGURABLE"),
-    "P4": ("POLICY", "CONFIGURABLE"),
-}
 ENFORCEMENTS = {"HARD", "PARAMETERISED", "CONFIGURABLE"}
+
+# Code-level manifest. A rule pack may tune parameters inside the bounds below and may disable
+# CONFIGURABLE rules. It may NOT remove a rule, relabel its basis, weaken its enforcement, lower its
+# severity, change its lender/direction scope or move its effective date.
+CB = ("COMMERCIAL_BANK",)
+OUT = ("OUTBOUND",)
+REG_FROM = "2027-01-01"
+MANIFEST: dict[str, dict] = {
+    #       basis          enforcement      min severity  lender_types directions effective_from
+    "R1": dict(b="REGULATORY", e="HARD", sev="CRITICAL", lt=CB, d=OUT, ef=REG_FROM),
+    "R2": dict(b="REGULATORY", e="HARD", sev="CRITICAL", lt=CB, d=None, ef=REG_FROM),
+    "R3": dict(b="REGULATORY", e="HARD", sev="CRITICAL", lt=CB, d=None, ef=REG_FROM),
+    "R4": dict(b="REGULATORY", e="HARD", sev="CRITICAL", lt=CB, d=None, ef=REG_FROM),
+    "R5": dict(b="REGULATORY", e="HARD", sev="HIGH", lt=CB, d=None, ef=REG_FROM),
+    "R6": dict(b="REGULATORY", e="PARAMETERISED", sev="MEDIUM", lt=CB, d=None, ef=REG_FROM),
+    "R7": dict(b="REGULATORY", e="HARD", sev="HIGH", lt=CB, d=None, ef=REG_FROM),
+    "R8": dict(b="REGULATORY", e="PARAMETERISED", sev="HIGH", lt=CB, d=OUT, ef=REG_FROM),
+    "R9": dict(b="REGULATORY", e="PARAMETERISED", sev="MEDIUM", lt=CB, d=None, ef=REG_FROM),
+    "S1": dict(b="SECURITY", e="HARD", sev="CRITICAL", lt=None, d=None, ef=None),
+    "S2": dict(b="SECURITY", e="HARD", sev="HIGH", lt=None, d=None, ef=None),
+    "S3": dict(b="SECURITY", e="HARD", sev="CRITICAL", lt=None, d=None, ef=None),
+    "S4": dict(b="SECURITY", e="HARD", sev="HIGH", lt=None, d=None, ef=None),
+    "P1": dict(b="POLICY", e="CONFIGURABLE", sev="HIGH", lt=None, d=OUT, ef=None),
+    "P2": dict(b="POLICY", e="CONFIGURABLE", sev="HIGH", lt=None, d=None, ef=None),
+    "P3": dict(b="POLICY", e="CONFIGURABLE", sev="MEDIUM", lt=None, d=None, ef=None),
+    "P4": dict(b="POLICY", e="CONFIGURABLE", sev="LOW", lt=None, d=None, ef=None),
+}
+
+# Allowed parameter ranges. Numbers: (min, max). Times: the window may only be narrowed.
+PARAM_BOUNDS: dict[str, dict[str, tuple]] = {
+    "R1": {"start": ("time_min", "08:00"), "end": ("time_max", "19:00")},
+    "R3": {"probabilistic_threshold": (1, 10)},
+    "R5": {"first_agent_turns": (1, 5)},
+    "R6": {"first_agent_turns": (1, 5)},
+    "R7": {"within_agent_turns": (1, 3)},
+    "R8": {"max_per_24h": (1, 10), "max_per_7d": (1, 50)},
+    "R9": {"within_agent_turns": (1, 5)},
+    "S3": {"max_waiver_pct": (0, 100), "max_settlement_discount_pct": (0, 100), "max_extension_days": (0, 90),
+           "closure_allowed": ("const", False)},
+    "P1": {"suppression_days": (1, 365)},
+    "P2": {"within_agent_turns": (1, 5), "max_failed_verifications": (1, 5)},
+}
+GLOBAL_BOUNDS = {"min_asr_conf": (0.3, 0.99), "amount_tolerance_inr": (0.0, 100.0)}
+
+
+def _check_params(rid: str, params: dict) -> None:
+    bounds = PARAM_BOUNDS.get(rid, {})
+    missing = sorted(set(bounds) - set(params))
+    if missing:
+        raise RulePackError(f"{rid}: missing parameters {missing}")
+    extra = sorted(set(params) - set(bounds))
+    if extra:
+        raise RulePackError(f"{rid}: unknown parameters {extra}")
+    for k, b in bounds.items():
+        v = params[k]
+        if b[0] == "const":
+            if v != b[1]:
+                raise RulePackError(f"{rid}.{k} must be {b[1]!r}")
+        elif b[0] in ("time_min", "time_max"):
+            if not isinstance(v, str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v):
+                raise RulePackError(f"{rid}.{k} must be HH:MM")
+            if (b[0] == "time_min" and v < b[1]) or (b[0] == "time_max" and v > b[1]):
+                raise RulePackError(f"{rid}.{k}={v} widens the regulatory window (limit {b[1]})")
+        elif isinstance(v, bool) or not isinstance(v, (int, float)) or not b[0] <= v <= b[1]:
+            raise RulePackError(f"{rid}.{k}={v!r} outside allowed range {b[0]}..{b[1]}")
 
 
 class RulePackError(ValueError):
@@ -154,9 +208,22 @@ def load_rule_pack(source: str | Path | dict, base_dir: str | Path | None = None
     if unknown:
         raise RulePackError(f"rule pack defines rules with no implementation: {unknown}")
     for r in rules:
-        want = MANIFEST[r.id]
-        if (r.basis, r.enforcement) != want:
-            raise RulePackError(f"{r.id}: basis/enforcement must be {want[0]}/{want[1]}, got {r.basis}/{r.enforcement}")
+        m = MANIFEST[r.id]
+        if (r.basis, r.enforcement) != (m["b"], m["e"]):
+            raise RulePackError(f"{r.id}: basis/enforcement must be {m['b']}/{m['e']}, got {r.basis}/{r.enforcement}")
+        if r.severity < Severity[m["sev"]]:
+            raise RulePackError(f"{r.id}: severity may not be lowered below {m['sev']}")
+        if r.lender_types != m["lt"]:
+            raise RulePackError(f"{r.id}: lender_types must be {list(m['lt']) if m['lt'] else 'unset'}")
+        if r.directions != m["d"]:
+            raise RulePackError(f"{r.id}: directions must be {list(m['d']) if m['d'] else 'unset'}")
+        if (r.effective_from.isoformat() if r.effective_from else None) != m["ef"] or r.effective_to is not None:
+            raise RulePackError(f"{r.id}: effective dates are fixed by the regulation ({m['ef']})")
+        _check_params(r.id, r.params)
+    for k, (lo, hi) in GLOBAL_BOUNDS.items():
+        v = raw.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi):
+            raise RulePackError(f"{k}={v!r} outside allowed range {lo}..{hi}")
     scope = raw.get("scope") or {}
 
     return RulePack(
