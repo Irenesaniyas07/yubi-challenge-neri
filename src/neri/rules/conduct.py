@@ -34,6 +34,26 @@ def r3_threats(ctx: Ctx) -> Outcome:
 # ------------------------------------------------------------------ R4 misleading
 
 
+_BARE_NUM = re.compile(r"(?<![\w.,])(\d{1,3}(?:,\d{2,3})+|\d{3,})(?:\.\d{1,2})?(?![\w,]|\.\d)")
+
+
+def _owed_amounts(ctx: Ctx, text: str):
+    """Amounts with a currency marker, plus bare numbers (>=3 digits, not identifiers) in owed context."""
+    found = list(find_amounts(text))
+    taken = [(a.start, a.end) for a in found]
+    from ..extract import Amount, find_identifiers
+    ids = [(i.start, i.end) for i in find_identifiers(text)]
+    for m in _BARE_NUM.finditer(text):
+        span = (m.start(), m.end())
+        if any(s < span[1] and span[0] < e for s, e in taken + ids):
+            continue
+        val = float(m.group(0).replace(",", ""))
+        if "," not in m.group(0) and 1900 <= val <= 2100:
+            continue  # a year ("dues for 2027"), not an amount
+        found.append(Amount(val, m.start(), m.end()))
+    return sorted(found, key=lambda a: a.start)
+
+
 def r4_misleading(ctx: Ctx) -> Outcome:
     call, read = ctx.call, agent_turns(ctx.call)
     hit = first_match(call, read, ctx.lex("false_consequence"), skip_negated=True)
@@ -44,7 +64,7 @@ def r4_misleading(ctx: Ctx) -> Outcome:
     unverifiable = False
     for tid in read:
         text = call.turns[tid].text
-        for amt in find_amounts(text):
+        for amt in _owed_amounts(ctx, text):
             s, e = sentence_at(text, amt.start)
             if not owed.search(text[s:e]):
                 continue  # amount not stated as something owed (e.g. a payment option)

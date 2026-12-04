@@ -45,16 +45,27 @@ def _opt_str(raw: dict, key: str) -> str | None:
     return val
 
 
-def _parse_turn(t: Any, idx: int) -> Turn:
+SPEAKER_ALIASES = {
+    "agent": Speaker.AGENT, "bot": Speaker.AGENT, "assistant": Speaker.AGENT, "ai": Speaker.AGENT,
+    "voicebot": Speaker.AGENT, "system_agent": Speaker.AGENT,
+    "borrower": Speaker.BORROWER, "customer": Speaker.BORROWER, "user": Speaker.BORROWER,
+    "caller": Speaker.BORROWER, "callee": Speaker.BORROWER, "human": Speaker.BORROWER,
+}
+
+
+def _parse_turn(t: Any, idx: int, ids_given: bool) -> Turn:
     if not isinstance(t, dict):
         raise IngestError(f"turn[{idx}] is not an object")
-    tid = _req(t, "turn_id", int)
-    if tid != idx:
-        raise IngestError(f"turn_id must be contiguous from 0 (expected {idx}, got {tid})")
-    try:
-        speaker = Speaker(_req(t, "speaker", str))
-    except ValueError as e:
-        raise IngestError(f"turn[{idx}] unknown speaker") from e
+    if ids_given:
+        tid = _req(t, "turn_id", int)
+        if tid != idx:
+            raise IngestError(f"turn_id must be contiguous from 0 (expected {idx}, got {tid})")
+    else:
+        tid = idx  # no turn_id anywhere: list order is the turn order
+    label = _req(t, "speaker", str).strip().lower()
+    if label not in SPEAKER_ALIASES:
+        raise IngestError(f"turn[{idx}] unknown speaker '{label}' (known: {sorted(SPEAKER_ALIASES)})")
+    speaker = SPEAKER_ALIASES[label]
     text = _req(t, "text", str)
     conf = t.get("asr_conf", 1.0)
     if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0.0 <= conf <= 1.0:
@@ -79,7 +90,10 @@ def parse_call(raw: Any) -> Call:
         raise IngestError("call_id is empty")
     borrower_id = _req(raw, "borrower_id", str)
     turns_raw = _req(raw, "turns", list)
-    turns = tuple(_parse_turn(t, i) for i, t in enumerate(turns_raw))
+    with_id = [isinstance(t, dict) and "turn_id" in t for t in turns_raw]
+    if any(with_id) and not all(with_id):
+        raise IngestError("turn_id must be given on every turn or on none")
+    turns = tuple(_parse_turn(t, i, all(with_id) and bool(with_id)) for i, t in enumerate(turns_raw))
 
     try:
         direction = Direction(raw.get("direction", "OUTBOUND"))
@@ -145,6 +159,7 @@ def parse_call(raw: Any) -> Call:
         account=account,  # type: ignore[arg-type]
         consents=tuple(consents),
         events=tuple(sorted(events, key=lambda ev: (ev.turn_id, ev.type))),
+        events_present="events" in raw and raw["events"] is not None,
         turns=turns,
         content_hash=content_hash(raw),
     )

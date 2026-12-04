@@ -43,7 +43,7 @@ JSON call records
 | `src/neri/evaluator.py` | Engine; enforces E1–E7 and E10 for every rule |
 | `src/neri/semantic.py`, `config/semantic_corpus.json` | Dependency-free intent classifier (hashed n-grams + logistic regression), trained at load time; REVIEW-only |
 | `src/neri/synth.py`, `bench.py` | Seeded generator with ground truth + held-out phrasings; benchmark |
-| `tests/` | 110 tests: per-rule adversarial cases, engine invariants, Hypothesis property tests |
+| `tests/` | 118 tests: per-rule adversarial cases, engine invariants, Hypothesis property tests |
 | `scripts/build_sample.py` | Rebuilds `data/sample_calls.json` (300 synthetic + 7 showcase + broken records) |
 
 ## Other commands

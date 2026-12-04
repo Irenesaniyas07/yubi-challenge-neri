@@ -165,7 +165,7 @@ Cross-call rules (R8, P1) read a per-borrower history store keyed by `borrower_i
 
 | Invariant(s) | Test file · tests |
 |---|---|
-| R1–R9, S1–S4, P1–P4 | `tests/test_rules.py` (73 cases: boundaries, adversarial phrasings, cross-call) |
+| R1–R9, S1–S4, P1–P4 | `tests/test_rules.py` (81 cases: boundaries, adversarial phrasings, cross-call) |
 | E1 totality | `test_engine_invariants.py::test_e1_*`, `test_properties.py::test_totality_and_no_crash_on_arbitrary_input` |
 | E2 idempotency | `test_e2_*`, `test_rules.py::test_r8_duplicates_do_not_count` |
 | E3 determinism | `test_e3_*`, `test_properties.py::test_order_independent_and_deterministic`, `test_semantic.py::test_deterministic_across_processes_and_hash_seeds` |

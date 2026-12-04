@@ -39,6 +39,23 @@ def _summary(rep) -> dict:
     }
 
 
+def load_records(path: str) -> list:
+    """Accepts a JSON array, a single JSON object, or JSON Lines (one call per line)."""
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        out = []
+        for n, line in enumerate(text.splitlines(), 1):
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    out.append({"_unparseable_line": n})  # becomes an INGEST_ERROR verdict (E1)
+        return out
+    return data if isinstance(data, list) else [data]
+
+
 def cmd_evaluate(a) -> int:
     pack = load_rule_pack(a.pack)
     out = Path(a.out)
@@ -47,7 +64,7 @@ def cmd_evaluate(a) -> int:
     if log_path.exists():
         log_path.unlink()  # each evaluate run starts a fresh chain
     engine = Engine(pack, audit_mod.AuditLog(log_path))
-    records = json.loads(Path(a.calls).read_text(encoding="utf-8"))
+    records = load_records(a.calls)
     rep = engine.run(records)
     (out / "verdicts.json").write_text(
         json.dumps([verdict_to_dict(v) for v in rep.verdicts], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
