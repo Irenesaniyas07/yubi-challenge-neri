@@ -1,0 +1,2 @@
+# Runtime dependencies (the engine itself is standard-library only).
+tzdata==2025.2

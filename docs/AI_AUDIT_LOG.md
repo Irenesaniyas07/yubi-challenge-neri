@@ -1,0 +1,35 @@
+# AI Assistance Audit Log
+
+**Tools used:** Claude (Anthropic, Opus 5.5, via claude.ai) generated most of the code, tests and docs, working from `docs/INVARIANTS.md`. Every entry below is a real defect that the AI produced in this repository, with the evidence that exposed it and the fix that is now in the code. Add your own entries as you review and change the code.
+
+---
+
+### 1. Negation scope swallowed conditional threats (flawed logic)
+- **Generated:** `extract.is_negated()` treated any negation word within 4 words before a match as negating it.
+- **Symptom:** the first benchmark run showed R3 recall of **0.667 on phrasings the lexicon was written for**. Every miss was a sentence like *"If you don't pay, our people will come to your house."* The "don't" belongs to the *condition*, but the code read it as negating the threat. The same bug hid "If you don't pay today, the police will arrest you" from R4 and R7.
+- **Diagnosis:** dumped every false negative with its transcript (bench script in `src/neri/bench.py`). All of them shared a comma-separated `if … don't …` clause.
+- **Fix:** negation now only looks inside the current clause (splits on `, : ;` and `but/so/and/then/otherwise`), and a negation inside an `if/unless` clause is treated as a condition, not a negation. Seen-phrasing recall went to 1.0. Regression tests: `test_r3_threats`, `test_r4` (police case).
+
+### 2. 12-digit account numbers classified as phone numbers (incorrect assumption)
+- **Generated:** the identifier classifier assumed any 12-digit number starting with `91` was an Indian mobile number with country code.
+- **Symptom:** S2 missed `918425637694` spoken as a full account number (benchmark false negative).
+- **Fix:** the `91` prefix counts as a country code only when written with `+`. Test: `test_s2[...918425637694...]`.
+
+### 3. Identifier regex broke on a trailing comma (subtle bug)
+- **Generated:** the lookahead `(?![\d,])` meant to stop the regex extending into Indian-format amounts like `1,24,500`.
+- **Symptom:** in "card 4111 1111 1111 1111, acct …" the regex backtracked and matched only 12 of the 16 digits, so the card was misclassified.
+- **Fix:** only reject a comma when it is followed by a digit: `(?!\d)(?![,.]\d)`.
+
+### 4. Empty transcripts passed transcript rules (fail-open)
+- **Generated:** rules such as S2 ("no full identifiers spoken") returned PASS when there were no agent turns at all.
+- **Symptom:** caught while writing the E4 test `test_not_applicable_is_never_counted_as_pass`: an inbound pre-2027 call with zero turns came out `PASS`.
+- **Fix:** the engine downgrades any transcript-based PASS that read zero turns to `UNVERIFIABLE`.
+
+### 5. Wrong ground truth in the synthetic generator
+- **Generated:** labels in `synth.py` did not mark R7 when an injected bad line ("…so pay today") came after a bereavement trigger.
+- **Symptom:** R7 showed "false positives". On inspection the engine was right and the oracle was wrong.
+- **Lesson:** when a metric disagrees with the system, check the labels before changing the detector.
+
+### 6. Wrong expected value in a test
+- **Generated:** `test_r1_uses_borrower_timezone_not_server` expected 10:00 IST to be outside the window in `Asia/Dubai`. It is 08:30 there, which is inside.
+- **Fix:** the test now uses `America/New_York` (23:30 the previous evening).

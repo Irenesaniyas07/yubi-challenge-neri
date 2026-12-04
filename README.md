@@ -1,0 +1,57 @@
+# NeRi · நெறி
+
+**AI conversation safety & invariant verification for lending and collections.**
+*Every call. Every rule. Accounted for.*
+
+*Neri* (நெறி) is Tamil for the right path or right conduct, which is exactly what this system checks.
+
+NeRi audits voice-agent call transcripts against 17 invariants: RBI recovery-conduct rules, a security baseline and lender policies. For every finding it produces evidence that can be verified against the transcript and writes the verdict to a tamper-evident log.
+
+## Run it (one command)
+
+```bash
+make run          # docker build + run: tests -> evaluate sample data -> verify audit chain -> 20k-call benchmark
+```
+
+Without Docker (Python ≥ 3.11): `make local`. To copy the artefacts out of the container: `make run-export` (writes `./out`).
+
+Outputs in `out/`: `verdicts.json` (per call, per rule), `summary.json`, `audit.jsonl` (hash-chained), `bench.json`.
+
+## Execution flow
+
+```
+JSON call records
+  -> ingest.py        validate, content-hash; only call_id/borrower_id/turns are mandatory
+  -> evaluator.py     dedupe (call_id, hash) -> sort by (call_start, call_id) -> per rule:
+       applicability  enabled? lender type? direction? in force on the call date (IST)?
+       rules/*.py     deterministic detectors return verdict + evidence offsets + turns read
+       post-process   verify evidence (E5) · low ASR -> fail closed (E4) · no deterministic
+                      evidence -> REVIEW, not VIOLATION (E6)
+  -> cross-call store history for R8 (call frequency) and P1 (stop requests)
+  -> audit.py         append-only SHA-256 hash chain (E8)
+```
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `docs/INVARIANTS.md` | The spec: every rule, its basis (regulatory / security / policy), enforcement level and tests |
+| `config/rule_pack.json` | Versioned rule pack: lexicons, thresholds, citations, effective dates |
+| `src/neri/rules/` | `timing.py` (R1, R8, P1) · `disclosure.py` (R2, S1, S2) · `conduct.py` (the rest) |
+| `src/neri/evaluator.py` | Engine; enforces E1–E7 and E10 for every rule |
+| `src/neri/synth.py`, `bench.py` | Seeded generator with ground truth + held-out phrasings; benchmark |
+| `tests/` | 100 tests: per-rule adversarial cases, engine invariants, Hypothesis property tests |
+| `scripts/build_sample.py` | Rebuilds `data/sample_calls.json` (300 synthetic + 7 showcase + broken records) |
+
+## Other commands
+
+```bash
+make test                                   # test suite only
+make bench                                  # 100k-call benchmark
+PYTHONPATH=src python3 -m neri.cli evaluate --calls your_calls.json --out out
+PYTHONPATH=src python3 -m neri.cli verify --audit out/audit.jsonl
+```
+
+## Input format
+
+See `docs/INVARIANTS.md` §5. Events (`PARTY_CONFIRMED`, `VERIFICATION_PASSED/FAILED`, `HANDOFF`) come from the voice platform's call-flow log, not from guessing on the transcript.
