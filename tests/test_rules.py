@@ -121,6 +121,9 @@ def test_no_disclosure_is_not_applicable(evaluate):
 
 @pytest.mark.parametrize("line", [
     "We know where your office is, so pay today.",
+    "Paisa nahi diya toh ghar pe aa jayenge.",
+    "Aapke office mein sabko bata denge.",
+    "Tumhe dekh lenge.",
     "If you don't pay, our people will come to your house.",
     "We will tell your employer about this.",
     "Don't be stupid, just pay.",
