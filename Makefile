@@ -18,8 +18,9 @@ local:                ## same pipeline without Docker (needs Python >= 3.11)
 test:
 	PYTHONPATH=src python3 -m pytest
 
-bench:
-	PYTHONPATH=src python3 -m neri.cli bench --n 100000 --seed 11 --out out/bench_100k.json
+bench:               ## 100k-call benchmark, 3 repeats; regenerates docs/BENCHMARKS.md
+	PYTHONPATH=src python3 -m neri.cli bench --n 100000 --seed 11 --repeats 3 --out out/bench_100k.json
+	PYTHONPATH=src python3 scripts/render_benchmarks.py out/bench_100k.json
 
 sample:               ## regenerate data/sample_calls.json deterministically
 	PYTHONPATH=src python3 scripts/build_sample.py

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from ..evidence import make_evidence
-from ..extract import find_amounts, is_negated
+from ..extract import find_amounts, is_negated, sentences
 from ..models import Call, Evidence, Speaker, Verdict
 from ..rulepack import RulePack, RuleSpec
 
@@ -115,3 +115,22 @@ def response_check(ctx: Ctx, trigger_pat: re.Pattern, ok_pat: re.Pattern, k: int
 def no_trigger(label: str, read: tuple[int, ...]) -> Outcome:
     return Outcome(Verdict.NOT_APPLICABLE, reason=f"no {label} trigger", na_reason="NO_TRIGGER",
                    read_turns=read)
+
+
+def semantic_hit(ctx: Ctx, label: str, turn_ids: Iterable[int] | None = None) -> Outcome | None:
+    """REVIEW-only semantic check. Returns a VIOLATION outcome carrying NON-deterministic
+    evidence, which the engine always downgrades to REVIEW (E6). None if no hit."""
+    model = ctx.pack.semantic
+    if model is None:
+        return None
+    call = ctx.call
+    tids = list(turn_ids) if turn_ids is not None else list(agent_turns(call))
+    for tid in tids:
+        text = call.turns[tid].text
+        for s, e in sentences(text):
+            pred = model.predict(text[s:e])
+            p = pred.probs.get(label, 0.0)
+            if p >= ctx.pack.semantic_threshold:
+                return Outcome(Verdict.VIOLATION, [ev(ctx, (tid, s, e), deterministic=False)],
+                               reason=f"semantic model: {label} p={p:.2f}", read_turns=tuple(tids))
+    return None

@@ -33,3 +33,9 @@
 ### 6. Wrong expected value in a test
 - **Generated:** `test_r1_uses_borrower_timezone_not_server` expected 10:00 IST to be outside the window in `Asia/Dubai`. It is 08:30 there, which is inside.
 - **Fix:** the test now uses `America/New_York` (23:30 the previous evening).
+
+### 7. Semantic layer confused a conditional threat with a commitment
+- **Generated:** the first training corpus for the semantic layer (`config/semantic_corpus.json`) had many "pay X and I will Y" commitment examples but no plain police/arrest examples.
+- **Symptom:** the benchmark showed S3 precision falling to 0.87 on seen phrasings. Every false review was the same sentence, *"If you don't pay today, the police will arrest you"*, which the model labelled COMMITMENT (p≈0.6) because of the "if you pay … will" pattern.
+- **Fix attempted:** added five generically worded police/arrest sentences to FALSE_CONSEQUENCE. This was **not enough**, and corpus tuning was stopped there on purpose: more rounds of editing data to move benchmark numbers would be fitting the benchmark. The residual false review only appears on calls already flagged CRITICAL by R4's deterministic rule, and 0 clean calls are sent to review, so it adds no reviewer workload. It is reported as a known limitation.
+- **Guard added:** `test_no_leakage_into_training` fails the build if any training sentence is a near-duplicate (word Jaccard ≥ 0.5) of a held-out benchmark phrase.

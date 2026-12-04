@@ -84,7 +84,7 @@ def cmd_generate(a) -> int:
 
 def cmd_bench(a) -> int:
     from .bench import run_bench
-    res = run_bench(a.n, a.seed, a.pack)
+    res = run_bench(a.n, a.seed, a.pack, a.repeats)
     print(json.dumps(res, indent=2))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
@@ -112,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--n", type=int, default=20000)
     b.add_argument("--seed", type=int, default=11)
     b.add_argument("--pack", default=str(DEFAULT_PACK))
+    b.add_argument("--repeats", type=int, default=3)
     b.add_argument("--out", default="")
     b.set_defaults(fn=cmd_bench)
     a = ap.parse_args(argv)

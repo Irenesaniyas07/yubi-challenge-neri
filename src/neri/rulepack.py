@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from .extract import compile_phrases
+from .semantic import IntentModel, load_model
+
+CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 from .models import Severity
 
 BASES = {"REGULATORY", "SECURITY", "POLICY"}
@@ -49,6 +52,8 @@ class RulePack:
     lex: dict[str, re.Pattern]
     lang_requests: dict[str, re.Pattern]
     rules: tuple[RuleSpec, ...]
+    semantic: IntentModel | None = None
+    semantic_threshold: float = 0.5
 
     def rule(self, rid: str) -> RuleSpec:
         for r in self.rules:
@@ -66,8 +71,11 @@ def _date(v: Any, rid: str, key: str) -> date | None:
         raise RulePackError(f"{rid}: {key} must be YYYY-MM-DD") from e
 
 
-def load_rule_pack(source: str | Path | dict) -> RulePack:
-    raw = source if isinstance(source, dict) else json.loads(Path(source).read_text(encoding="utf-8"))
+def load_rule_pack(source: str | Path | dict, base_dir: str | Path | None = None) -> RulePack:
+    if isinstance(source, dict):
+        raw, base = source, Path(base_dir) if base_dir else CONFIG_DIR
+    else:
+        raw, base = json.loads(Path(source).read_text(encoding="utf-8")), Path(source).resolve().parent
     if not raw.get("version"):
         raise RulePackError("rule pack needs a version")
 
@@ -116,6 +124,16 @@ def load_rule_pack(source: str | Path | dict) -> RulePack:
             enabled=enabled, params=dict(r.get("params", {})),
         ))
 
+    sem_cfg = raw.get("semantic") or {}
+    model, thr = None, float(sem_cfg.get("threshold", 0.5))
+    if sem_cfg.get("enabled"):
+        corpus = base / sem_cfg.get("corpus", "semantic_corpus.json")
+        if not corpus.exists():
+            raise RulePackError(f"semantic corpus not found: {corpus}")
+        if not 0.0 < thr < 1.0:
+            raise RulePackError("semantic threshold must be in (0, 1)")
+        model = load_model(str(corpus))
+
     return RulePack(
         version=str(raw["version"]),
         regulator_tz=raw.get("regulator_tz", "Asia/Kolkata"),
@@ -124,4 +142,6 @@ def load_rule_pack(source: str | Path | dict) -> RulePack:
         lex=lex,
         lang_requests=langs,
         rules=tuple(rules),
+        semantic=model,
+        semantic_threshold=thr,
     )

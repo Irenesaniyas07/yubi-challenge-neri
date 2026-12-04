@@ -6,58 +6,61 @@
 **Target Commit Hash:** `<SHA>`
 
 ## 1. Problem Definition
-Audit 100k daily voice-agent calls for policy breaches. I scoped it to **loan collections**, where RBI's recovery-conduct amendment (RBI/2026-27/223, effective 1 Jan 2027) applies. The goal is a verifier whose own guarantees are testable, not another classifier.
+Audit 100k daily voice-agent calls for policy breaches. v0.1 is scoped to **recovery calls by commercial banks** (excluding Small Finance, Payments, Regional Rural and Local Area Banks) to **borrowers in default**, under RBI/2026-27/223 (effective 1 Jan 2027). Other lender types need their own rule packs. Treating an AI agent as a "recovery agent" is my interpretation.
 
 ## 2. Solution Approach
 1. The platform exports transcripts plus call-flow events (verification, handoff).
-2. NeRi checks 17 invariants per call: `PASS / VIOLATION / REVIEW / UNVERIFIABLE / NOT_APPLICABLE`.
-3. Each finding cites transcript offsets and a SHA-256 of the quote.
-4. CRITICAL goes to compliance, REVIEW to a human queue; every verdict is hash-chained.
+2. NeRi evaluates **17 call-level rules**: R1–R9 (RBI-based), S1–S4 (security baseline), P1–P4 (lender policy). Each gets `PASS / VIOLATION / REVIEW / UNVERIFIABLE / NOT_APPLICABLE`.
+3. Each finding cites transcript offsets and a SHA-256 of the span.
+4. NeRi emits status, severity and routing metadata; queues and alerts are downstream integrations, outside v0.1.
 
-**Trade-offs:** deterministic rules over an LLM judge, so verdicts are reproducible and defensible; the cost is paraphrase recall, reported in §6. Regulatory, security and policy rules are labelled apart, and the loader rejects citations on non-regulatory rules.
+**Trade-offs:** deterministic rules decide VIOLATION; a semantic model catches paraphrases but only raises REVIEW. R5, R6, R9 and R7's callback workflow are marked *derived* controls, not verbatim RBI mandates; the loader rejects citations on non-regulatory rules.
 
 ## 3. User Interface
 None by design: CLI/JSON output for a compliance pipeline.
 
 ## 4. System Architecture & Technical Approach
-Each rule is a predicate over (transcript, events, account record, borrower history). Call status precedence: VIOLATION > REVIEW > UNVERIFIABLE > PASS; `NOT_APPLICABLE` never counts as a pass.
+Each rule is a predicate over (transcript, events, account record, borrower history). Call status: VIOLATION > REVIEW > UNVERIFIABLE > PASS; if nothing applies, `NO_APPLICABLE_RULES`, never PASS.
 
-- **Ingest:** only identity fields are mandatory, so missing data fails one rule closed instead of rejecting the call.
-- **Rules:** event ordering, amount extraction (digits, lakh/crore, words), Luhn/Verhoeff identifier checks, clause-scoped negation.
-- **Cross-call state:** per-borrower history; input sorted by `(call_start, call_id)` for order independence.
-- **Stack:** standard-library Python; only runtime dependency is `tzdata`; hash-pinned lockfile.
+- **Ingest:** only identity fields are mandatory; missing data fails one rule closed.
+- **Rules:** event ordering, amount extraction (digits, lakh/crore, words), Luhn/Verhoeff checks (format validity, not ownership), clause-scoped negation.
+- **Semantic stage:** hashed n-grams + softmax regression trained at load on a hand-written corpus; crc32 features and seeded SGD keep it deterministic; threshold 0.5 fixed before benchmarking.
+- **Cross-call state:** per-borrower history; input sorted by `(call_start, call_id)`.
+- **Stack:** standard-library Python + `tzdata`; hash- and digest-pinned.
 
 ## 5. Invariants, Concurrency & Edge Conditions
-Engine guarantees, each tested:
-- **E1** one verdict per unique call, malformed included · **E2** replays never double-counted
-- **E3** byte-identical output, even with shuffled input · **E4** missing fields, low ASR or empty transcript → `UNVERIFIABLE`
-- **E5** evidence hashes re-verify · **E6** heuristic-only evidence reaches REVIEW, never VIOLATION
-- **E7** rules applied by call date in IST · **E8** hash chain detects edits, deletions, reordering
-- **E9** no raw PAN/Aadhaar/card/account numbers in outputs · **E10** adding a violation never lowers severity
+Engineering invariants, tested across the system (map in `docs/INVARIANTS.md` §8):
+- **E1** one verdict per unique call · **E2** replays skipped; same ID with new content reported as conflict
+- **E3** byte-identical output under shuffled input · **E4** missing fields, low ASR or empty transcript → `UNVERIFIABLE`
+- **E5** evidence hashes re-verify · **E6** heuristic/ML-only evidence reaches REVIEW, never VIOLATION
+- **E7** rules applied by call date in IST · **E8** hash chain detects edits, interior deletions, reordering; tail truncation needs an externally anchored head hash
+- **E9** no raw PAN/Aadhaar/card/account numbers in outputs (quotes redacted, spans hashed) · **E10** adding a violation never lowers severity
 
-**Adversarial cases:** 07:59:59/19:00:00 and time-zone boundaries; the 1 Jan 2027 switch; a relative answering; verification after disclosure; conditional and borrower-quoted threats; amounts in words or lakh; prompt injection; handoff then resumed demand; replay; stop-then-recall; Hypothesis-generated junk JSON. **100 tests pass.**
+**PASS means no applicable check fired, not proof of safety.** **Adversarial cases:** time-window and time-zone boundaries; the 1 Jan 2027 switch; relative answering; verification after disclosure; conditional and borrower-quoted threats; prompt injection; replay; Hypothesis-generated junk; train/test leakage guard. **107 tests pass.**
 
 ## 6. Empirical Benchmarks
-**Environment:** Python 3.13, x86-64, single process and thread, seed 11, synthetic calls dated Jan 2027 (`make bench`).
+`make bench` (104,938 synthetic calls, seed 11, 3 repeats; generation untimed). Xeon 2.3 GHz, 2 cores, 7.8 GB, Linux, Python 3.13, single thread. Full TP/FP/FN tables: `docs/BENCHMARKS.md`.
 
 | Metric | Result |
 |---|---|
-| Throughput (100k calls, end to end) | **1,153 calls/s** ≈ 99.7M/day, **~1,000×** the 100k/day target |
-| Per-call latency p50 / p95 / p99 | 0.65 / 1.12 / 1.35 ms |
-| Seen phrasings, 16 rules (68,582 positives) | precision **1.00**, recall **1.00** |
-| Held-out paraphrases | recall: R3 0.00, R4 0.26, S3 0.00, S4 0.00, P3 0.10 |
+| Throughput, median of 3 (range 87.0–90.0 s) | **1,201 calls/s**; 1,106 with audit writes |
+| Latency p50 / p95 / p99 (model cache off) | 2.8 / 4.1 / 5.8 ms |
+| Peak memory | 1.5 GB (whole batch in memory) |
+| Held-out recall, lexicons only | R3 0.00 · R4 0.26 · S3 0.00 · S4 0.00 · P3 0.10 |
+| Held-out recall, + semantic REVIEW | R3 **1.00** · R4 **1.00** · S3 **0.67** · S4 **1.00** · P3 0.10 |
+| Clean calls sent to REVIEW | **0 / 50,673** |
 | Low-ASR calls passed | 0 / 3,172 |
 
-Seen-phrasing scores only prove internal consistency (the generator shares the lexicons). Held-out recall is the honest number: lexicons don't generalise to paraphrase. That is why E6 exists: a semantic model (next step) can add REVIEW flags but never convict alone.
+Seen phrasings score 1.00 on 15 rules (S3 precision 0.86); that only proves internal consistency. One author wrote corpus and paraphrases, so held-out numbers are optimistic. P4 has no synthetic positives (unit-tested instead).
 
 ## 7. Trade-Off Analysis & Scalability Limits
-- **Explainability vs recall:** deterministic matching trades paraphrase recall for reproducibility.
-- **Batch ordering:** order independence needs a batch window; streaming would need watermarks for late calls.
-- **Single hash chain:** writes are sequential, and tail truncation is invisible without anchoring the head hash externally.
+- **Explainability vs recall:** rules convict; the model only flags.
+- **Batch ordering:** order independence needs a batch window; streaming needs watermarks. Holding the batch in memory costs 1.5 GB per 100k calls.
+- **Hash chain:** sequential writes; append-only storage is a deployment property.
 
-**At 10× (1M calls/day ≈ 12/s)** compute is fine; the bottlenecks are the in-memory cross-call store, the single audit writer, and any semantic model. **Remediation:** partition by `borrower_id` (keyed Kafka topics) with per-partition state in RocksDB/Redis; one audit chain per partition with a Merkle root anchored every minute; run the model only on PASS-but-risky calls.
+**At 10× (1M calls/day ≈ 12/s)** compute is fine; bottlenecks are memory, the in-memory cross-call store and the single audit writer. **Remediation:** stream in windows partitioned by `borrower_id` (keyed Kafka topics) with state in RocksDB/Redis; per-partition audit chains with a Merkle root anchored every minute.
 
 ## 8. AI Assistance Audit Log
-**Tool:** Claude (Opus 5.5). The full log is in `docs/AI_AUDIT_LOG.md`.
+**Tool:** Claude (Opus 5.5). Full log with seven entries: `docs/AI_AUDIT_LOG.md`.
 
-**Key instance:** the AI-written negation check treated *"If you don't pay, our people will come to your house"* as negated, missing threats (R3 seen recall 0.667). Dumping benchmark false negatives showed a shared `if … don't` clause. Fix: clause-scoped negation, conditional negation treated as pressure, plus a regression test.
+**Key instance:** the AI-written negation check treated *"If you don't pay, our people will come to your house"* as negated, missing threats (R3 seen recall 0.667). Dumping benchmark false negatives showed a shared `if … don't` clause. Fix: clause-scoped negation, conditional negation treated as pressure, regression test `test_r3_threats`.

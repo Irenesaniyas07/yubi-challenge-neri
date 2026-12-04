@@ -11,7 +11,7 @@
 |---|---|---|
 | A1 | Input is a **transcript** (ASR output) with per-turn speaker labels, timestamps and ASR confidence. Speech recognition itself is out of scope. | Low-confidence turns are treated as *unverifiable*, never as clean (see E4). |
 | A2 | An AI agent making collection calls on a lender's behalf is treated as that lender's **recovery agent / representative** for conduct purposes. This is our interpretation; RBI text speaks of employees and recovery agents, not AI systems. | If a regulator took a narrower view, the rules still stand as lender policy. Nothing becomes unsafe. |
-| A3 | Regulatory references are to the RBI **(Commercial Banks – Responsible Business Conduct) Fourth Amendment Directions, 2026** (RBI/2026-27/223, 6 Aug 2026, **effective 1 Jan 2027**). NBFCs, RRBs, co-operative banks and AIFIs received parallel amendments on the same date with different paragraph numbers. | The rule pack is keyed by `lender_type` + `effective_from`. Citations below are for commercial banks only. |
+| A3 | Regulatory references are to the RBI **(Commercial Banks – Responsible Business Conduct) Fourth Amendment Directions, 2026** (RBI/2026-27/223, 6 Aug 2026, **effective 1 Jan 2027**). Scope of v0.1: **commercial banks other than Small Finance, Payments, Regional Rural and Local Area Banks**, recovering dues from **borrowers in default**. Normal-course collections are covered by RBI only where a provision says so; v0.1 does not distinguish them. NBFCs, RRBs, co-operative banks and AIFIs received parallel amendments with different paragraph numbers and need their own rule packs. | Rules carry `lender_types: [COMMERCIAL_BANK]`; any other lender type gets `NOT_APPLICABLE` for regulatory rules (security and policy rules still run). |
 | A4 | Contact-window rules use the **borrower's local time**, not server time. There is no default: a missing `borrower_tz` makes R1 `UNVERIFIABLE` (E4). Effective dates are judged in the regulator's time zone (IST). | — |
 | A5 | Out of scope for v0.1: field visits (454Y(3),(5)), device-lock rules (454T, 454U), agency empanelment (454H–454N). | These are not voice-call behaviour. |
 
@@ -52,6 +52,14 @@ Every invariant has two independent labels. Keeping them apart stops us from pas
 | **R8** | No **excessive calling** to a borrower. | 454Z(4); call counts must be documented under 454P | PARAMETERISED: RBI sets **no number**; caps (per day / per week) are lender config | HIGH | Cross-call, deterministic: sliding-window count per borrower |
 | **R9** | When the borrower raises a **complaint or dispute**, the agent provides the grievance channel. | 454AA | PARAMETERISED (grievance details from config) | MEDIUM | Hybrid: trigger → grievance contact present in a later agent turn |
 
+**Direct vs derived basis.** RBI text directly mandates R1, R2, R3, R4, R8 (the prohibition; the numeric cap is lender config) and the core of R7 (avoid bereavement, medical emergencies, calamities and marriage functions; all four are in the R7 trigger lexicon). The following are NeRi's **derived controls** built on an RBI provision, not verbatim mandates:
+- **R5:** 454Z(5) bars anonymous calls; requiring the lender's name *before* dues are discussed is our ordering.
+- **R6:** 454P gives telling the borrower about recording as an example of a "reasonable precaution"; making it mandatory is lender policy.
+- **R7:** the callback/handoff workflow after a sensitive occasion is our operational policy.
+- **R9:** 454AA mandates a grievance mechanism; requiring it on the call when a complaint is raised is our trigger.
+
+The rule pack's `citation` field marks each of these as `[derived: …]`. NeRi does not certify RBI compliance: it checks a defined subset of call behaviour against the lender's chosen interpretation.
+
 ### 3.2 Security baseline (not regulation, and never cited as such)
 
 | ID | Invariant | Enforcement | Severity | Detection |
@@ -85,13 +93,17 @@ These are the guarantees the tests must prove under stress. They matter as much 
 | **E3 Determinism** | Same transcript + same rule-pack version + same model version → **byte-identical** verdict. No wall-clock or random state in evaluation. | Run twice, hash-compare outputs |
 | **E4 Fail-closed** | Missing or malformed inputs that an invariant needs (no timestamp, no tz, ASR confidence below threshold on a turn the rule read, an empty transcript) → `UNVERIFIABLE`. **Never `PASS`.** Evidence that sits only in low-confidence turns cannot convict → `REVIEW`. | Mutation tests that strip fields one at a time |
 | **E5 Evidence integrity** | Every `VIOLATION`/`REVIEW` cites `turn_id` + character offsets and `sha256(transcript[turn][start:end])`. The engine re-verifies each one before emitting it. | Checked for every finding; tamper test |
-| **E6 Hard-verdict provenance** | A `VIOLATION` on a HARD invariant needs **deterministic evidence**. A probabilistic detector alone can only produce `REVIEW`. An ML model cannot convict on its own. | Test: disable rules, keep classifier → zero `VIOLATION`s |
+| **E6 Hard-verdict provenance** | A `VIOLATION` on a HARD invariant needs **deterministic evidence**. A probabilistic detector alone (the pressure heuristic, or the semantic intent model in `semantic.py`) can only produce `REVIEW`. An ML model cannot convict on its own. | `test_semantic_hit_is_review_never_violation`, `test_e6_*` |
 | **E7 Temporal correctness** | Rules are evaluated by **call date**, not processing date. A call on 31 Dec 2026 is judged under the pre-amendment pack; 1 Jan 2027 under the new one. | Boundary tests at 23:59:59 / 00:00:00 IST |
-| **E8 Tamper-evident audit log** | Verdicts go to an append-only, hash-chained log. Any edit, deletion or reordering breaks chain verification. *Limit:* deleting entries from the tail is only detectable if the head hash is anchored outside the log. | Tamper tests: edit / delete / reorder → verifier fails at that index |
+| **E8 Tamper-evident audit log** | Verdicts go to a hash-chained log. Edits, interior deletions and reordering break verification at that index. **Limits:** tail truncation, or replacing the whole chain with a recomputed one, is only detectable against an externally anchored head hash (the run prints it via `summary.json`/`verify`). Hash chaining does not make a file append-only; that is a storage permission (WORM bucket, append-only ACL) of the deployment. | Tamper tests: edit / delete / reorder → verifier fails at that index |
 | **E9 Redaction** | No raw PII (full account numbers, PAN, Aadhaar, phone) in logs, reports or the audit log. | Scan all outputs with the S2 detector → zero hits |
 | **E10 Monotonic severity** | Adding evidence can never *lower* a call's overall severity. | Property test |
 
-**E5 vs E9 tension:** E5 wants the exact quote, E9 forbids raw PII in outputs. Resolved by storing a *hash* of the quote plus a *redacted* display quote: anyone holding the transcript can verify the evidence, and the outputs never hold the raw identifier.
+**What PASS means:** no applicable check found a violation. It is **not** proof the conversation was safe: lexicons and the semantic model have measured, non-zero miss rates (see `docs/BENCHMARKS.md`). Calls where a check could not run reliably are `UNVERIFIABLE`, never `PASS`.
+
+**Routing:** NeRi emits status, severity and evidence per call. Sending CRITICAL to compliance or REVIEW to a human queue is done by downstream integrations, which are outside v0.1.
+
+**E5 vs E9 tension:** E5 wants the exact quote, E9 forbids raw PII in outputs. Resolved by storing offsets + a *hash* of the original span plus a *redacted* display quote: anyone holding the (access-controlled) transcript can verify the evidence, and the outputs never hold the raw identifier. The hash is for integrity, not confidentiality: a hash of a short, guessable identifier could be brute-forced, which is why the quote is also redacted and the transcript store must be restricted.
 
 **Performance targets** (benchmarks, not invariants): 100k calls/day ≈ 1.2 calls/s on average. Design for 10× peak (~12 calls/s) on one container. Rules-path p99 latency per call to be measured and reported. Classifier path reported separately.
 
@@ -146,3 +158,23 @@ Cross-call rules (R8, P1) read a per-borrower history store keyed by `borrower_i
 - Reports show `NOT_APPLICABLE` separately from `PASS` and never add it to pass rates.
 - A call's overall status is `PASS` only if every *applicable* invariant passed. A call with nothing applicable is reported as `NO_APPLICABLE_RULES`, not `PASS`.
 - Each `NOT_APPLICABLE` carries a machine-readable reason: `BEFORE_EFFECTIVE_DATE`, `AFTER_SUNSET`, `OUT_OF_SCOPE_DIRECTION` or `RULE_DISABLED_BY_POLICY`.
+
+---
+
+## 8. Where each guarantee is tested
+
+| Invariant(s) | Test file · tests |
+|---|---|
+| R1–R9, S1–S4, P1–P4 | `tests/test_rules.py` (70 cases: boundaries, adversarial phrasings, cross-call) |
+| E1 totality | `test_engine_invariants.py::test_e1_*`, `test_properties.py::test_totality_and_no_crash_on_arbitrary_input` |
+| E2 idempotency | `test_e2_*`, `test_rules.py::test_r8_duplicates_do_not_count` |
+| E3 determinism | `test_e3_*`, `test_properties.py::test_order_independent_and_deterministic`, `test_semantic.py::test_deterministic_across_processes_and_hash_seeds` |
+| E4 fail-closed | `test_e4_*` (5 tests), `test_not_applicable_is_never_counted_as_pass` |
+| E5 evidence | `test_e5_*`, `test_properties.py::test_evidence_always_verifies` |
+| E6 provenance | `test_e6_*`, `test_semantic.py::test_semantic_hit_is_review_never_violation`, `test_r3_pressure_only_goes_to_review` |
+| E7 temporal | `test_e7_*`, `test_rules.py::test_r1_not_in_force_before_2027`, `test_r1_effective_date_judged_in_ist` |
+| E8 audit chain | `test_e8_tamper_detection`, `test_e8_refuses_to_append_to_corrupt_log` |
+| E9 redaction | `test_e9_*`, `test_properties.py::test_no_raw_identifier_survives_in_output` |
+| E10 monotonic | `test_e10_*`, `test_properties.py::test_adding_a_violation_never_lowers_severity` |
+| Rule-pack discipline | `test_hard_rule_cannot_be_disabled`, `test_non_regulatory_rule_cannot_claim_a_citation`, … |
+| Semantic layer | `tests/test_semantic.py` (leakage guard, determinism, false-review budget) |
