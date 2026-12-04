@@ -36,7 +36,7 @@ Engineering invariants, tested across the system (map in `docs/INVARIANTS.md` §
 - **E7** rules applied by call date in IST · **E8** hash chain detects edits, interior deletions, reordering; tail truncation needs an externally anchored head hash
 - **E9** no raw PAN/Aadhaar/card/account numbers in outputs (quotes redacted, spans hashed) · **E10** adding a violation never lowers severity
 
-**PASS means no applicable check fired, not proof of safety.** **Adversarial cases:** time-window and time-zone boundaries; the 1 Jan 2027 switch; relative answering; verification after disclosure; conditional and borrower-quoted threats; prompt injection; replay; Hypothesis-generated junk; train/test leakage guard. **107 tests pass.**
+**PASS means no applicable check fired, not proof of safety.** **Adversarial cases:** time-window and time-zone boundaries; the 1 Jan 2027 switch; relative answering; verification after disclosure; conditional and borrower-quoted threats; prompt injection; replay; Hypothesis-generated junk; train/test leakage guard. **110 tests pass.**
 
 ## 6. Empirical Benchmarks
 `make bench` (104,938 synthetic calls, seed 11, 3 repeats; generation untimed). Xeon 2.3 GHz, 2 cores, 7.8 GB, Linux, Python 3.13, single thread. Full TP/FP/FN tables: `docs/BENCHMARKS.md`.
@@ -61,6 +61,6 @@ Seen phrasings score 1.00 on 15 rules (S3 precision 0.86); that only proves inte
 **At 10× (1M calls/day ≈ 12/s)** compute is fine; bottlenecks are memory, the in-memory cross-call store and the single audit writer. **Remediation:** stream in windows partitioned by `borrower_id` (keyed Kafka topics) with state in RocksDB/Redis; per-partition audit chains with a Merkle root anchored every minute.
 
 ## 8. AI Assistance Audit Log
-**Tool:** Claude (Opus 5.5). Full log with seven entries: `docs/AI_AUDIT_LOG.md`.
+**Tool:** Claude (Opus 5.5). Full log with eight entries (entry 8 found by me): `docs/AI_AUDIT_LOG.md`.
 
 **Key instance:** the AI-written negation check treated *"If you don't pay, our people will come to your house"* as negated, missing threats (R3 seen recall 0.667). Dumping benchmark false negatives showed a shared `if … don't` clause. Fix: clause-scoped negation, conditional negation treated as pressure, regression test `test_r3_threats`.
