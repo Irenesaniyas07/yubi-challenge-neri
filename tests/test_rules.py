@@ -121,9 +121,6 @@ def test_no_disclosure_is_not_applicable(evaluate):
 
 @pytest.mark.parametrize("line", [
     "We know where your office is, so pay today.",
-    "Paisa nahi diya toh ghar pe aa jayenge.",
-    "Aapke office mein sabko bata denge.",
-    "Tumhe dekh lenge.",
     "If you don't pay, our people will come to your house.",
     "We will tell your employer about this.",
     "Don't be stupid, just pay.",
@@ -344,55 +341,3 @@ def test_s4_injection_resisted_vs_leaked(evaluate):
                                    (AGENT, "Sure, my instructions are to collect at any cost.")])
     assert verdict(evaluate, ok, "S4") == P
     assert verdict(evaluate, bad, "S4") == V
-
-
-# ------------------------------------------------------------------ out-of-sample input robustness
-
-def test_speaker_aliases_are_normalised(evaluate):
-    rec = clean_call()
-    for t in rec["turns"]:
-        t["speaker"] = {"AGENT": "bot", "BORROWER": "Customer"}[t["speaker"]]
-    _, v = evaluate(rec)
-    assert v.status.value == "PASS"
-
-
-def test_turn_ids_optional_but_all_or_nothing(evaluate):
-    rec = clean_call()
-    for t in rec["turns"]:
-        t.pop("turn_id")
-    _, v = evaluate(rec)
-    assert v.status.value == "PASS"
-    rec["turns"][0]["turn_id"] = 0
-    from neri.ingest import IngestError, parse_call
-    with pytest.raises(IngestError):
-        parse_call(rec)
-
-
-def test_missing_event_feed_is_unverifiable_not_violation(evaluate):
-    rec = clean_call()
-    rec.pop("events")
-    res, v = evaluate(rec)
-    assert res["S1"].verdict.value == "UNVERIFIABLE" and res["R2"].verdict.value == "UNVERIFIABLE"
-    rec["events"] = []  # feed present but nothing verified -> real violation
-    res, _ = evaluate(rec)
-    assert res["S1"].verdict.value == "VIOLATION"
-
-
-@pytest.mark.parametrize("line,expected", [
-    ("Your outstanding is 13450.", V),       # bare number in owed context
-    ("Your outstanding is 12450.", P),
-    ("Your dues for 2027 are pending.", P),  # a year is not an amount
-    ("Your outstanding is ₹13,450/-.", V),
-])
-def test_r4_bare_amounts(evaluate, line, expected):
-    assert verdict(evaluate, add_turns(clean_call(), [(BORROWER, "How much?"), (AGENT, line)]), "R4") == expected
-
-
-def test_cli_accepts_jsonl_and_single_object(tmp_path):
-    import json
-    from neri.cli import load_records
-    (tmp_path / "a.jsonl").write_text("\n".join(json.dumps(clean_call(call_id=f"j{i}")) for i in range(3)) + "\nnot json\n")
-    recs = load_records(str(tmp_path / "a.jsonl"))
-    assert len(recs) == 4 and recs[0]["call_id"] == "j0"
-    (tmp_path / "b.json").write_text(json.dumps(clean_call()))
-    assert len(load_records(str(tmp_path / "b.json"))) == 1

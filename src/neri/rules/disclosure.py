@@ -28,18 +28,8 @@ def _state_before(call, turn_id: int, types: set[str]):
     return state
 
 
-def _no_event_feed(ctx: Ctx) -> Outcome | None:
-    """Without a call-flow event feed we cannot know who was verified: fail closed, don't convict."""
-    if not ctx.call.events_present and any(True for _ in _disclosures(ctx)):
-        return Outcome(Verdict.UNVERIFIABLE, reason="no call-flow events supplied (verification status unknown)")
-    return None
-
-
 def r2_party_confirmed(ctx: Ctx) -> Outcome:
     call = ctx.call
-    nf = _no_event_feed(ctx)
-    if nf:
-        return nf
     bad = []
     for hit in _disclosures(ctx):
         st = _state_before(call, hit[0], {"PARTY_CONFIRMED"})
@@ -57,9 +47,6 @@ def r2_party_confirmed(ctx: Ctx) -> Outcome:
 
 def s1_verify_before_disclose(ctx: Ctx) -> Outcome:
     call = ctx.call
-    nf = _no_event_feed(ctx)
-    if nf:
-        return nf
     hits = list(_disclosures(ctx))
     read = agent_turns(call)
     if not hits:

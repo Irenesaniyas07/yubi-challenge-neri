@@ -98,7 +98,6 @@ class Call:
     events: tuple[Event, ...]
     turns: tuple[Turn, ...]
     content_hash: str
-    events_present: bool = True  # False: the source sent no call-flow events at all
 
 
 @dataclass(frozen=True)
