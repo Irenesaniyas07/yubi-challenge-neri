@@ -2,7 +2,7 @@
 
 **Candidate Name:** Irene Saniya
 **Institution & Roll Identifier:** VIT Vellore | 23BAI0222
-**GitHub Repository Link:** https://github.com/Irenesaniyas07/neri
+**GitHub Repository Link:** https://github.com/Irenesaniyas07/yubi-challenge-neri
 **Target Commit Hash:** `<SHA>`
 
 ## 1. Problem Definition
