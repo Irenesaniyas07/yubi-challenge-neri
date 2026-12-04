@@ -1,0 +1,61 @@
+"""Append-only, hash-chained audit log (E8).
+
+Each line: {"seq": n, "prev": <hash of line n-1>, "record": {...}, "hash": sha256(prev + canonical(record) + seq)}.
+Editing, deleting, inserting or reordering any line breaks verification at that index.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from .ingest import canonical_json
+
+GENESIS = "0" * 64
+
+
+def _entry_hash(seq: int, prev: str, record: dict) -> str:
+    payload = f"{seq}|{prev}|{canonical_json(record)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class AuditLog:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._seq, self._prev = 0, GENESIS
+        if self.path.exists():
+            ok, bad, n, last = _scan(self.path)
+            if not ok:
+                raise RuntimeError(f"refusing to append: audit log corrupt at entry {bad}")
+            self._seq, self._prev = n, last
+
+    def append(self, record: dict) -> str:
+        h = _entry_hash(self._seq, self._prev, record)
+        line = canonical_json({"seq": self._seq, "prev": self._prev, "record": record, "hash": h})
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        self._seq, self._prev = self._seq + 1, h
+        return h
+
+
+def _scan(path: Path) -> tuple[bool, int, int, str]:
+    prev, seq = GENESIS, 0
+    with path.open(encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            try:
+                e = json.loads(line)
+                ok = (e["seq"] == i and e["prev"] == prev
+                      and e["hash"] == _entry_hash(i, prev, e["record"]))
+            except (ValueError, KeyError, TypeError):
+                ok = False
+            if not ok:
+                return False, i, i, prev
+            prev, seq = e["hash"], i + 1
+    return True, -1, seq, prev
+
+
+def verify(path: str | Path) -> tuple[bool, int]:
+    """Returns (ok, index_of_first_bad_entry or -1)."""
+    ok, bad, _, _ = _scan(Path(path))
+    return ok, bad
