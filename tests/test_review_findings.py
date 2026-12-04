@@ -218,3 +218,64 @@ def test_changed_content_in_later_run_is_a_conflict(pack):
 def test_missing_lender_id_makes_history_rules_unverifiable(evaluate):
     res, _ = evaluate(clean_call(lender_id=""))
     assert res["R8"].verdict.value == "UNVERIFIABLE" and res["P1"].verdict.value == "UNVERIFIABLE"
+
+
+# ---------------------------------------------------------------- configuration integrity + crash safety
+
+def test_core_lexicon_phrases_cannot_be_removed():
+    raw = _raw()
+    raw["lexicons"]["threat_deterministic"] = ["zzzz"]
+    with pytest.raises(RulePackError, match="core"):
+        load_rule_pack(raw)
+
+
+def test_lexicons_can_be_extended():
+    raw = _raw()
+    raw["lexicons"]["threat_deterministic"].append("nee veetuku varuvom")
+    load_rule_pack(raw)
+
+
+def test_regulator_timezone_is_fixed():
+    raw = _raw()
+    raw["regulator_tz"] = "UTC"
+    with pytest.raises(RulePackError):
+        load_rule_pack(raw)
+
+
+def test_semantic_threshold_cannot_switch_the_model_off():
+    raw = _raw()
+    raw["semantic"]["threshold"] = 0.999
+    with pytest.raises(RulePackError):
+        load_rule_pack(raw)
+
+
+def _calls(n):
+    return [clean_call(call_id=f"k{i}", borrower_id="BK", call_start=f"2027-01-05T1{i}:00:00+05:30") for i in range(n)]
+
+
+def test_crash_after_audit_before_state_is_recovered(tmp_path):
+    """Run 1 writes the audit log but 'crashes' before saving state. Run 2 over the same batch must not
+    re-process anything, must not duplicate audit records, and must still know the call history."""
+    out, state = tmp_path / "out", tmp_path / "state.json"
+    out.mkdir()
+    pack = load_rule_pack(PACK_PATH)
+    Engine(pack, audit.AuditLog(out / "audit.jsonl")).run(_calls(3))  # no state written: the crash
+    batch = tmp_path / "calls.json"
+    batch.write_text(json.dumps(_calls(4)))
+    main(["evaluate", "--calls", str(batch), "--out", str(out), "--state", str(state)])
+    summ = json.loads((out / "summary.json").read_text())
+    assert summ["recovered_from_audit_log"] == 3
+    assert summ["verdicts_out"] == 1 and summ["duplicates_skipped"] == 3   # only the new call is evaluated
+    assert len((out / "audit.jsonl").read_text().splitlines()) == 4         # no duplicate audit records
+    last = [json.loads(l)["record"] for l in (out / "audit.jsonl").read_text().splitlines()][-1]
+    r8 = next(r for r in last["results"] if r["rule_id"] == "R8")
+    assert r8["verdict"] == "VIOLATION"                                     # history survived the crash
+    assert json.loads(state.read_text())["audit_entries"] == 4
+
+
+def test_state_file_is_replaced_atomically(tmp_path):
+    out, state = tmp_path / "out", tmp_path / "state.json"
+    batch = tmp_path / "calls.json"
+    batch.write_text(json.dumps(_calls(2)))
+    main(["evaluate", "--calls", str(batch), "--out", str(out), "--state", str(state)])
+    assert state.exists() and not (tmp_path / "state.json.tmp").exists()

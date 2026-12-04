@@ -13,6 +13,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from .core_lexicons import CORE_LEXICONS
 from .extract import compile_phrases
 from .semantic import IntentModel, load_model
 
@@ -64,6 +65,25 @@ PARAM_BOUNDS: dict[str, dict[str, tuple]] = {
     "P2": {"within_agent_turns": (1, 5), "max_failed_verifications": (1, 5)},
 }
 GLOBAL_BOUNDS = {"min_asr_conf": (0.3, 0.99), "amount_tolerance_inr": (0.0, 100.0)}
+REGULATOR_TZ = "Asia/Kolkata"  # RBI effective dates are IST dates; not configurable
+SEMANTIC_THRESHOLD_BOUNDS = (0.3, 0.9)
+
+
+def _check_core_lexicons(lex_raw: dict) -> None:
+    for key, core in CORE_LEXICONS.items():
+        if key not in lex_raw:
+            raise RulePackError(f"lexicon '{key}' is mandatory")
+        if isinstance(core, dict):  # language_request: code -> phrases
+            for code, phrases in core.items():
+                have = set(lex_raw[key].get(code, [])) if isinstance(lex_raw[key], dict) else set()
+                missing = [x for x in phrases if x not in have]
+                if missing:
+                    raise RulePackError(f"lexicon '{key}.{code}' may add phrases but not remove core ones: {missing[:3]}")
+        else:
+            have = set(lex_raw[key]) if isinstance(lex_raw[key], list) else set()
+            missing = [x for x in core if x not in have]
+            if missing:
+                raise RulePackError(f"lexicon '{key}' may add phrases but not remove core ones: {missing[:3]}")
 
 
 def _check_params(rid: str, params: dict) -> None:
@@ -146,6 +166,9 @@ def load_rule_pack(source: str | Path | dict, base_dir: str | Path | None = None
         raise RulePackError("rule pack needs a version")
 
     lex_raw = raw.get("lexicons", {})
+    _check_core_lexicons(lex_raw)
+    if raw.get("regulator_tz", REGULATOR_TZ) != REGULATOR_TZ:
+        raise RulePackError(f"regulator_tz is fixed to {REGULATOR_TZ}")
     lang_raw = lex_raw.get("language_request", {})
     try:
         lex = {k: compile_phrases(v) for k, v in lex_raw.items() if k != "language_request"}
@@ -196,8 +219,9 @@ def load_rule_pack(source: str | Path | dict, base_dir: str | Path | None = None
         corpus = base / sem_cfg.get("corpus", "semantic_corpus.json")
         if not corpus.exists():
             raise RulePackError(f"semantic corpus not found: {corpus}")
-        if not 0.0 < thr < 1.0:
-            raise RulePackError("semantic threshold must be in (0, 1)")
+        lo, hi = SEMANTIC_THRESHOLD_BOUNDS
+        if not lo <= thr <= hi:
+            raise RulePackError(f"semantic threshold must be in {lo}..{hi}")
         model = load_model(str(corpus))
 
     ids = {r.id for r in rules}
@@ -228,7 +252,7 @@ def load_rule_pack(source: str | Path | dict, base_dir: str | Path | None = None
 
     return RulePack(
         version=str(raw["version"]),
-        regulator_tz=raw.get("regulator_tz", "Asia/Kolkata"),
+        regulator_tz=REGULATOR_TZ,
         min_asr_conf=float(raw.get("min_asr_conf", 0.6)),
         amount_tolerance=float(raw.get("amount_tolerance_inr", 1.0)),
         lex=lex,

@@ -176,17 +176,20 @@ class Engine:
         far = datetime.max.replace(tzinfo=timezone.utc)
         parsed.sort(key=lambda c: (c.call_start.astimezone(timezone.utc) if c.call_start else far, c.call_id))
         for v in errors:
-            self._emit(rep, v)
+            self._emit(rep, v, None)
         for call in parsed:
             v = self.evaluate_call(call)
-            self.history.record(call, self._stop_time(call))
-            self._emit(rep, v)
+            stop = self._stop_time(call)
+            self.history.record(call, stop)
+            self._emit(rep, v, CrossCallStore.history_facts(call, stop))
         return rep
 
-    def _emit(self, rep: RunReport, v: CallVerdict) -> None:
+    def _emit(self, rep: RunReport, v: CallVerdict, history: dict | None) -> None:
         rep.verdicts.append(v)
         if self.audit is not None:
-            self.audit.append(verdict_to_dict(v))
+            # the audit log is the write-ahead record: it carries what a restart needs to rebuild state
+            self.audit.append({**verdict_to_dict(v), "history": history})
+            self.history.audit_entries += 1
 
 
 def verdict_to_dict(v: CallVerdict) -> dict:

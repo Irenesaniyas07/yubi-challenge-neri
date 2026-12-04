@@ -57,6 +57,7 @@ class CrossCallStore:
         self.stops: dict[tuple[str, str], list[tuple[datetime, str, bool]]] = {}
         # idempotency ledger: call key -> content hash of the version that was evaluated (E2 across runs)
         self.seen: dict[str, str] = {}
+        self.audit_entries = 0  # how many audit-log entries this state already reflects
 
     @staticmethod
     def key(call) -> tuple[str, str]:
@@ -71,6 +72,29 @@ class CrossCallStore:
         if stop is not None:
             self.stops.setdefault(k, []).append((stop[0], call.call_id, stop[1]))
 
+    @staticmethod
+    def history_facts(call, stop: tuple[datetime, bool] | None) -> dict | None:
+        """The minimum a later run needs to rebuild this call's effect on history (written to the audit log)."""
+        if call.call_start is None:
+            return None
+        return {"lender_id": call.lender_id, "borrower_id": call.borrower_id,
+                "call_start": call.call_start.isoformat(), "direction": call.direction.value,
+                "stop_at": stop[0].isoformat() if stop else None, "stop_confident": bool(stop[1]) if stop else None}
+
+    def apply_audit_record(self, rec: dict) -> None:
+        """Replay one audit-log record into the ledger and history (crash recovery)."""
+        self.seen.setdefault(rec["call_id"], rec["content_hash"])
+        h = rec.get("history")
+        if not h or not h.get("lender_id"):
+            return
+        k = (h["lender_id"], h["borrower_id"])
+        start = datetime.fromisoformat(h["call_start"])
+        if h["direction"] == "OUTBOUND":
+            self.outbound.setdefault(k, []).append((start, rec["call_id"]))
+        if h.get("stop_at"):
+            self.stops.setdefault(k, []).append((datetime.fromisoformat(h["stop_at"]), rec["call_id"],
+                                                 bool(h["stop_confident"])))
+
     def to_json(self) -> dict:
         enc = lambda k: f"{k[0]}\u241f{k[1]}"  # unit-separator join, safe for ids
         return {
@@ -78,6 +102,7 @@ class CrossCallStore:
             "outbound": {enc(k): [[t.isoformat(), c] for t, c in sorted(v)] for k, v in sorted(self.outbound.items())},
             "stops": {enc(k): [[t.isoformat(), c, ok] for t, c, ok in sorted(v)] for k, v in sorted(self.stops.items())},
             "seen": dict(sorted(self.seen.items())),
+            "audit_entries": self.audit_entries,
         }
 
     @classmethod
@@ -89,6 +114,7 @@ class CrossCallStore:
         for k, rows in data.get("stops", {}).items():
             st.stops[dec(k)] = [(datetime.fromisoformat(t), c, bool(ok)) for t, c, ok in rows]
         st.seen = dict(data.get("seen", {}))
+        st.audit_entries = int(data.get("audit_entries", 0))
         return st
 
 

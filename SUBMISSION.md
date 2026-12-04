@@ -22,10 +22,10 @@ None by design: CLI/JSON output for a compliance pipeline.
 ## 4. System Architecture & Technical Approach
 Call status: VIOLATION > REVIEW > UNVERIFIABLE > PASS; if nothing applies, `NO_APPLICABLE_RULES`, never PASS.
 
-- **Ingest:** strict validation, speaker aliases, JSON/JSONL; missing data fails one rule closed. A code manifest stops config weakening any rule; parameters tune within bounds.
+- **Ingest:** strict validation, speaker aliases, JSON/JSONL; missing data fails one rule closed. A code manifest and core lexicons stop config weakening any rule; parameters tune within bounds.
 - **Rules:** event ordering, amount extraction, Luhn/Verhoeff format checks, clause-scoped negation.
 - **Semantic stage:** hashed n-grams + softmax regression trained at load; crc32 features and seeded SGD keep it deterministic; threshold fixed before benchmarking.
-- **Cross-call state:** keyed by `(lender_id, borrower_id)`, persisted across runs with an idempotency ledger (`--state`); input sorted by `(call_start, call_id)`.
+- **Cross-call state:** keyed by `(lender_id, borrower_id)`, persisted with an idempotency ledger and rebuilt from the audit log after a crash; input sorted by `(call_start, call_id)`.
 - **Stack:** standard-library Python + `tzdata`; hash- and digest-pinned.
 
 ## 5. Invariants, Concurrency & Edge Conditions
@@ -36,7 +36,7 @@ Engineering invariants, tested across the system (map in `docs/INVARIANTS.md` §
 - **E7** rules applied by call date in IST · **E8** hash chain detects edits, deletions, reordering; runs extend it and export a checkpoint that detects truncation
 - **E9** no raw PAN/Aadhaar/card/account numbers in outputs (quotes redacted, spans hashed) · **E10** adding a violation never lowers severity
 
-**PASS means no applicable check fired, not proof of safety.** **Adversarial cases:** time-zone boundaries, the 2027 switch, relatives answering, conditional and quoted threats, prompt injection, replay, malformed input, Hypothesis-generated junk, leakage guard. **149 tests pass.**
+**PASS means no applicable check fired, not proof of safety.** **Adversarial cases:** time-zone boundaries, relatives answering, conditional threats, prompt injection, replay, crashes, malformed input, Hypothesis junk. **155 tests pass.**
 
 ## 6. Empirical Benchmarks
 `make bench` (104,938 synthetic calls, seed 11, 3 repeats; generation untimed). Xeon 2.3 GHz, 2 cores, 7.8 GB, Linux, Python 3.13, single thread. Full TP/FP/FN tables: `docs/BENCHMARKS.md`.

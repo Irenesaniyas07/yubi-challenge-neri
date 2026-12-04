@@ -61,6 +61,17 @@ def verify(path: str | Path) -> tuple[bool, int]:
     return ok, bad
 
 
+def records(path: str | Path, start: int = 0):
+    """Yield (index, record) for entries from `start` on. Verifies the chain first."""
+    ok, bad = verify(path)
+    if not ok:
+        raise ValueError(f"audit log corrupt at entry {bad}")
+    with Path(path).open(encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if i >= start:
+                yield i, json.loads(line)["record"]
+
+
 def head(path: str | Path) -> tuple[int, str]:
     """(number of entries, hash of the last entry). Store this OUTSIDE the log (ticket, email,
     WORM bucket): it is what makes tail truncation and whole-chain replacement detectable."""

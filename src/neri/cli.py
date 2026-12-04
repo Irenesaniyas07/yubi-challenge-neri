@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -64,18 +65,31 @@ def cmd_evaluate(a) -> int:
     if a.fresh_audit and log_path.exists():
         log_path.unlink()  # explicit opt-in only: by default the chain is extended, never erased
     from .rules.timing import CrossCallStore
-    history = None
+    history = CrossCallStore()
     if a.state and Path(a.state).exists():
         history = CrossCallStore.from_json(json.loads(Path(a.state).read_text(encoding="utf-8")))
+    recovered = 0
+    if log_path.exists():
+        # crash recovery: the audit log is the source of truth; replay anything the state has not seen
+        if history.audit_entries > audit_mod.head(log_path)[0]:
+            history = CrossCallStore()  # state is ahead of this log (log was reset): rebuild from the log
+        for i, rec in audit_mod.records(log_path, start=history.audit_entries):
+            history.apply_audit_record(rec)
+            history.audit_entries = i + 1
+            recovered += 1
     engine = Engine(pack, audit_mod.AuditLog(log_path), history)
     records = load_records(a.calls)
     rep = engine.run(records)
     (out / "verdicts.json").write_text(
         json.dumps([verdict_to_dict(v) for v in rep.verdicts], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     summ = _summary(rep)
-    if a.state:
-        Path(a.state).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.state).write_text(json.dumps(engine.history.to_json(), sort_keys=True) + "\n", encoding="utf-8")
+    summ["recovered_from_audit_log"] = recovered
+    if a.state:  # atomic replace: a crash leaves either the old or the new state, never half a file
+        st = Path(a.state)
+        st.parent.mkdir(parents=True, exist_ok=True)
+        tmp = st.with_name(st.name + ".tmp")
+        tmp.write_text(json.dumps(engine.history.to_json(), sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, st)
     ok, bad = audit_mod.verify(log_path)
     summ["audit_chain_ok"] = ok
     if ok:
