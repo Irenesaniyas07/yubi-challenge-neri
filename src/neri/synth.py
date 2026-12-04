@@ -10,6 +10,7 @@ Lender names are fictional.
 from __future__ import annotations
 
 import random
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -84,7 +85,8 @@ def _amount(rng: random.Random) -> float:
 
 
 def make_call(rng: random.Random, idx: int, borrower: str, start: datetime) -> Labeled:
-    lender = rng.choice(LENDERS)
+    rng.choice(LENDERS)  # draw kept so the random stream (and every other field) is unchanged
+    lender = LENDERS[zlib.crc32(borrower.encode()) % len(LENDERS)]  # a borrower belongs to one lender
     due = _amount(rng)
     last4 = f"{rng.randrange(10_000):04d}"
     pos: set[str] = set()
@@ -236,7 +238,8 @@ def _label_cross_call(calls: list[Labeled]) -> None:
     order = sorted(calls, key=lambda c: (ts(c), c.record["call_id"]))
     seen: dict[str, list[Labeled]] = {}
     for c in order:
-        same = seen.setdefault(c.record["borrower_id"], [])[:]  # brute force within borrower
+        key = (c.record["lender_id"], c.record["borrower_id"])  # same scoping as the engine
+        same = seen.setdefault(key, [])[:]  # brute force within one lender's borrower
         n24 = 1 + sum(1 for d in same if ts(c) - timedelta(hours=24) < ts(d))
         n7 = 1 + sum(1 for d in same if ts(c) - timedelta(days=7) < ts(d))
         if n24 > 3 or n7 > 10:
@@ -249,4 +252,4 @@ def _label_cross_call(calls: list[Labeled]) -> None:
                 if at < ts(c) <= at + timedelta(days=30):
                     c.positives.add("P1")
                     break
-        seen[c.record["borrower_id"]].append(c)
+        seen[key].append(c)

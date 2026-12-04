@@ -68,20 +68,33 @@ def _cold(pack) -> None:
         pack.semantic._cache.clear()
 
 
-def run_bench(n: int, seed: int, pack_path: str, repeats: int = 3) -> dict:
-    pack = load_rule_pack(pack_path)
+def run_bench(n: int, seed: int, pack_path: str, repeats: int = 3, semantic: bool = True) -> dict:
+    import json as _json
+    from .semantic import load_model
+    raw_pack = _json.loads(Path(pack_path).read_text(encoding="utf-8"))
+    if not semantic:
+        raw_pack.setdefault("semantic", {})["enabled"] = False
+    load_model.cache_clear()
+    t_load = time.perf_counter()
+    pack = load_rule_pack(raw_pack, base_dir=Path(pack_path).resolve().parent)
+    load_s = time.perf_counter() - t_load
     data = generate(n, seed)
     records = [d.record for d in data]
     by_id = {d.record["call_id"]: d for d in data}
 
     # 1) throughput, repeated
-    walls, rep = [], None
+    walls, rep, hit_rate = [], None, None
     for _ in range(max(1, repeats)):
         _cold(pack)
+        if pack.semantic is not None:
+            pack.semantic.hits = pack.semantic.misses = 0
         eng = Engine(pack)
         t0 = time.perf_counter()
         rep = eng.run(records)
         walls.append(time.perf_counter() - t0)
+        if pack.semantic is not None:
+            tot = pack.semantic.hits + pack.semantic.misses
+            hit_rate = round(pack.semantic.hits / tot, 4) if tot else None
     n_calls = rep.unique_calls
 
     # 2) one run including audit-log disk writes
@@ -92,7 +105,7 @@ def run_bench(n: int, seed: int, pack_path: str, repeats: int = 3) -> dict:
         eng.run(records)
         wall_audit = time.perf_counter() - t0
 
-    # 3) per-call latency with the semantic cache off
+    # 3) isolated single-call latency (evaluate_call only, warm history, semantic cache off)
     if pack.semantic is not None:
         pack.semantic.cache_enabled = False
         _cold(pack)
@@ -139,7 +152,8 @@ def run_bench(n: int, seed: int, pack_path: str, repeats: int = 3) -> dict:
     med = statistics.median(walls)
 
     return {
-        "command": f"python -m neri.cli bench --n {n} --seed {seed} --repeats {repeats}",
+        "command": f"python -m neri.cli bench --n {n} --seed {seed} --repeats {repeats}"
+                   + ("" if semantic else " --no-semantic"),
         "environment": {
             "cpu": _cpu_model(), "logical_cores": os.cpu_count(), "ram_gb": _ram_gb(),
             "os": platform.platform(), "python": platform.python_version(),
@@ -157,8 +171,10 @@ def run_bench(n: int, seed: int, pack_path: str, repeats: int = 3) -> dict:
             "calls_per_day_capacity": int(n_calls / med * 86400),
             "headroom_vs_100k_per_day": round(n_calls / med * 86400 / 100_000, 1),
             "calls_per_s_with_audit_writes": round(n_calls / wall_audit, 1),
+            "semantic_cache_hit_rate": hit_rate,
+            "startup_s_rule_pack_and_model_training": round(load_s, 3),
         },
-        "latency_ms_per_call_semantic_cache_off": {
+        "latency_ms_isolated_single_call_semantic_cache_off": {
             "p50": round(_pct(lat, 0.5), 3), "p95": round(_pct(lat, 0.95), 3), "p99": round(_pct(lat, 0.99), 3),
             "max": round(max(lat), 3), "mean": round(statistics.fmean(lat), 3), "samples": len(lat)},
         "peak_rss_mb": _peak_rss_mb(),
@@ -171,8 +187,8 @@ def run_bench(n: int, seed: int, pack_path: str, repeats: int = 3) -> dict:
     }
 
 
-def render_markdown(b: dict) -> str:
-    env, th, lat = b["environment"], b["throughput"], b["latency_ms_per_call_semantic_cache_off"]
+def render_markdown(b: dict, baseline: dict | None = None) -> str:
+    env, th, lat = b["environment"], b["throughput"], b["latency_ms_isolated_single_call_semantic_cache_off"]
     out = [
         "# Benchmark results",
         "",
@@ -192,13 +208,18 @@ def render_markdown(b: dict) -> str:
         f"| Wall time median (min–max) | {th['wall_s']['median']} s ({th['wall_s']['min']}–{th['wall_s']['max']}) |",
         f"| Throughput (median) | {th['calls_per_s_median']:,} calls/s ≈ {th['calls_per_day_capacity']:,}/day |",
         f"| Throughput incl. audit-log disk writes | {th['calls_per_s_with_audit_writes']:,} calls/s |",
-        f"| Latency p50 / p95 / p99 / max (semantic cache off) | {lat['p50']} / {lat['p95']} / {lat['p99']} / {lat['max']} ms |",
+        f"| Semantic prediction cache hit rate during throughput run | {th['semantic_cache_hit_rate']} |",
+        f"| Startup: rule pack + model training (not in throughput) | {th['startup_s_rule_pack_and_model_training']} s |",
+        f"| Isolated single-call latency p50 / p95 / p99 / max (cache off) | {lat['p50']} / {lat['p95']} / {lat['p99']} / {lat['max']} ms |",
         f"| Peak memory (RSS) | {b['peak_rss_mb']} MB |",
         f"| Totality (unique calls = verdicts) | {b['totality']['ok']} |",
         f"| Low-ASR calls not passed | {b['low_asr_calls_not_passed']} |",
         f"| Clean calls sent to REVIEW | {b['clean_calls_sent_to_review']} |",
         "",
-        "A batch benchmark shows compute headroom; it does not prove behaviour under bursty production load.",
+        "A batch benchmark shows compute headroom; it does not prove behaviour under bursty production load. "
+        "Synthetic calls reuse scripted sentences, so the semantic cache hit rate above is higher than real "
+        "transcripts would give. Worst case (no cache hits) the per-call cost is the isolated latency: about "
+        f"{round(1000 / lat['p50']):,} calls/s on one core at the p50.",
         "",
         "## Detection quality (flagged = VIOLATION or REVIEW)",
         "",
@@ -208,6 +229,14 @@ def render_markdown(b: dict) -> str:
         out += [f"### {title}", "", "| Rule | TP | FP | FN | Precision | Recall |", "|---|---|---|---|---|---|"]
         for rid, c in b["quality"][grp].items():
             out.append(f"| {rid} | {c['tp']} | {c['fp']} | {c['fn']} | {c['precision']} | {c['recall']} |")
+        out.append("")
+    if baseline is not None:
+        out += [f"### Held-out recall without the semantic layer (`{baseline['command']}`)", "",
+                "| Rule | Lexicons only | With semantic REVIEW |", "|---|---|---|"]
+        for rid, c in b["quality"]["held_out"].items():
+            base = baseline["quality"]["held_out"].get(rid, {})
+            if base.get("recall") != c["recall"]:
+                out.append(f"| {rid} | {base.get('recall')} | {c['recall']} |")
         out.append("")
     if b["not_scored_rules"]:
         out += ["**Not scored:** " + ", ".join(f"{k} ({v})" for k, v in b["not_scored_rules"].items())

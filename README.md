@@ -10,7 +10,7 @@ NeRi audits voice-agent call transcripts against 17 invariants: RBI recovery-con
 ## Run it (one command)
 
 ```bash
-make run          # docker build + run: tests -> evaluate sample data -> verify audit chain -> 20k-call benchmark
+make run          # docker build + run: tests -> evaluate sample data -> verify audit chain -> 10k-call benchmark (3 repeats)
 ```
 
 Without Docker (Python ≥ 3.11): `make local`. To copy the artefacts out of the container: `make run-export` (writes `./out`).
@@ -43,7 +43,7 @@ JSON call records
 | `src/neri/evaluator.py` | Engine; enforces E1–E7 and E10 for every rule |
 | `src/neri/semantic.py`, `config/semantic_corpus.json` | Dependency-free intent classifier (hashed n-grams + logistic regression), trained at load time; REVIEW-only |
 | `src/neri/synth.py`, `bench.py` | Seeded generator with ground truth + held-out phrasings; benchmark |
-| `tests/` | 107 tests: per-rule adversarial cases, engine invariants, Hypothesis property tests |
+| `tests/` | 118 tests: per-rule adversarial cases, engine invariants, Hypothesis property tests |
 | `scripts/build_sample.py` | Rebuilds `data/sample_calls.json` (300 synthetic + 7 showcase + broken records) |
 
 ## Other commands
@@ -51,10 +51,11 @@ JSON call records
 ```bash
 make test                                   # test suite only
 make bench                                  # 100k-call benchmark (3 repeats) + regenerates docs/BENCHMARKS.md
-PYTHONPATH=src python3 -m neri.cli evaluate --calls your_calls.json --out out
+PYTHONPATH=src python3 -m neri.cli evaluate --calls your_calls.json --out out --state out/state.json
 PYTHONPATH=src python3 -m neri.cli verify --audit out/audit.jsonl
+PYTHONPATH=src python3 -m neri.cli verify --audit out/audit.jsonl --entries <N> --head <hash>   # against a stored checkpoint
 ```
 
 ## Input format
 
-See `docs/INVARIANTS.md` §5. Events (`PARTY_CONFIRMED`, `VERIFICATION_PASSED/FAILED`, `HANDOFF`) come from the voice platform's call-flow log, not from guessing on the transcript.
+See `docs/INVARIANTS.md` §5. Accepts a JSON array, a single JSON object or JSON Lines. Speaker labels such as `agent`/`bot`/`customer`/`user` are normalised; `turn_id` is optional. `account.in_default=false` takes a call out of RBI scope. Use `--state` to carry call history (R8 call caps, P1 stop requests) across daily runs; history is per `(lender_id, borrower_id)`. Each run extends `out/audit.jsonl` and writes a checkpoint to `summary.json`. Events (`PARTY_CONFIRMED`, `VERIFICATION_PASSED/FAILED`, `HANDOFF`) come from the voice platform's call-flow log, not from guessing on the transcript.

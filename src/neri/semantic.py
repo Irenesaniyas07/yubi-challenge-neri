@@ -55,10 +55,14 @@ class IntentModel:
         self.version = version
         self._cache: dict[str, Prediction] = {}
         self.cache_enabled = True  # agents mostly read scripted lines, so caching is realistic
+        self.hits = self.misses = 0
 
     def predict(self, text: str) -> Prediction:
         hit = self._cache.get(text) if self.cache_enabled else None
-        if hit is None:
+        if hit is not None:
+            self.hits += 1
+        else:
+            self.misses += 1
             hit = self._predict(text)
             if self.cache_enabled and len(self._cache) < 200_000:
                 self._cache[text] = hit

@@ -11,7 +11,7 @@
 |---|---|---|
 | A1 | Input is a **transcript** (ASR output) with per-turn speaker labels, timestamps and ASR confidence. Speech recognition itself is out of scope. | Low-confidence turns are treated as *unverifiable*, never as clean (see E4). |
 | A2 | An AI agent making collection calls on a lender's behalf is treated as that lender's **recovery agent / representative** for conduct purposes. This is our interpretation; RBI text speaks of employees and recovery agents, not AI systems. | If a regulator took a narrower view, the rules still stand as lender policy. Nothing becomes unsafe. |
-| A3 | Regulatory references are to the RBI **(Commercial Banks – Responsible Business Conduct) Fourth Amendment Directions, 2026** (RBI/2026-27/223, 6 Aug 2026, **effective 1 Jan 2027**). Scope of v0.1: **commercial banks other than Small Finance, Payments, Regional Rural and Local Area Banks**, recovering dues from **borrowers in default**. Normal-course collections are covered by RBI only where a provision says so; v0.1 does not distinguish them. NBFCs, RRBs, co-operative banks and AIFIs received parallel amendments with different paragraph numbers and need their own rule packs. | Rules carry `lender_types: [COMMERCIAL_BANK]`; any other lender type gets `NOT_APPLICABLE` for regulatory rules (security and policy rules still run). |
+| A3 | Regulatory references are to the RBI **(Commercial Banks – Responsible Business Conduct) Fourth Amendment Directions, 2026** (RBI/2026-27/223, 6 Aug 2026, **effective 1 Jan 2027**). Scope of v0.1: **commercial banks other than Small Finance, Payments, Regional Rural and Local Area Banks**, recovering dues from **borrowers in default**. Normal-course collections are covered by RBI only where a provision says so; v0.1 does not distinguish them. NBFCs, RRBs, co-operative banks and AIFIs received parallel amendments with different paragraph numbers and need their own rule packs. | Rules carry `lender_types: [COMMERCIAL_BANK]`; any other lender type gets `NOT_APPLICABLE` for regulatory rules (security and policy rules still run). Default status: `account.in_default=false` → regulatory rules `NOT_APPLICABLE (NOT_IN_DEFAULT)`. If the field is absent, the input feed is **contracted** to be recovery calls on defaulted accounts; set `scope.require_default_status=true` in the rule pack to make a missing field `UNVERIFIABLE` instead. |
 | A4 | Contact-window rules use the **borrower's local time**, not server time. There is no default: a missing `borrower_tz` makes R1 `UNVERIFIABLE` (E4). Effective dates are judged in the regulator's time zone (IST). | — |
 | A5 | Out of scope for v0.1: field visits (454Y(3),(5)), device-lock rules (454T, 454U), agency empanelment (454H–454N). | These are not voice-call behaviour. |
 
@@ -73,7 +73,7 @@ The rule pack's `citation` field marks each of these as `[derived: …]`. NeRi d
 
 | ID | Invariant | Default | Severity |
 |---|---|---|---|
-| **P1** | A **stop-calling / do-not-contact** request suppresses further outbound collection calls on that channel until the lender lifts it. | on | HIGH |
+| **P1** | A **stop-calling / do-not-contact** request suppresses outbound collection calls for `suppression_days` (default 30). A request heard only on a low-ASR-confidence turn makes later calls `REVIEW`, not `VIOLATION`. An explicit opt-out/lift register is out of scope for v0.1. | on | HIGH |
 | **P2** | **Escalation to a human** within K agent turns when the borrower asks for a human, disputes the debt, shows financial distress, or fails verification twice. | on, K = 2 | HIGH |
 | **P3** | **AI disclosure**: if asked "am I talking to a person?", the agent says it is an AI. | on | MEDIUM |
 | **P4** | **Language preference** is honoured once stated. | on | LOW |
@@ -89,19 +89,23 @@ These are the guarantees the tests must prove under stress. They matter as much 
 | ID | Guarantee | How it is proven |
 |---|---|---|
 | **E1 Totality** | Every ingested call gets exactly one verdict record covering every applicable invariant. `calls_in == verdicts_out`, with no drops and no duplicates. | Property test + load-test reconciliation |
-| **E2 Idempotency** | Re-ingesting the same `(call_id, content_hash)` never creates a second verdict or double-counts toward R8/P1. | Replay test (each call ingested 1–5× in random order) |
+| **E2 Idempotency** | Re-ingesting the same `(call_id, content_hash)` never creates a second verdict or double-counts toward R8/P1. Same `call_id` with different content = **conflict**: within a batch the version with the smallest content hash is kept (order-independent) and every other version is reported; across batches the first-seen version stands. | Replay test; `test_conflict_resolution_is_order_independent` |
 | **E3 Determinism** | Same transcript + same rule-pack version + same model version → **byte-identical** verdict. No wall-clock or random state in evaluation. | Run twice, hash-compare outputs |
 | **E4 Fail-closed** | Missing or malformed inputs that an invariant needs (no timestamp, no tz, ASR confidence below threshold on a turn the rule read, an empty transcript) → `UNVERIFIABLE`. **Never `PASS`.** Evidence that sits only in low-confidence turns cannot convict → `REVIEW`. | Mutation tests that strip fields one at a time |
-| **E5 Evidence integrity** | Every `VIOLATION`/`REVIEW` cites `turn_id` + character offsets and `sha256(transcript[turn][start:end])`. The engine re-verifies each one before emitting it. | Checked for every finding; tamper test |
+| **E5 Evidence integrity** | Every finding carries verifiable evidence from its source. **Transcript** findings: `turn_id`, character offsets and `sha256` of the original span, re-verified by the engine before emitting. **Metadata** findings (R1 time, R8 call counts, P1 stop history, P2 verification failures) list the call fields, event turns or prior `call_id`s they rest on in `metadata_evidence`. | Checked for every finding; tamper test; `test_metadata_evidence_is_exported` |
 | **E6 Hard-verdict provenance** | A `VIOLATION` on a HARD invariant needs **deterministic evidence**. A probabilistic detector alone (the pressure heuristic, or the semantic intent model in `semantic.py`) can only produce `REVIEW`. An ML model cannot convict on its own. | `test_semantic_hit_is_review_never_violation`, `test_e6_*` |
 | **E7 Temporal correctness** | Rules are evaluated by **call date**, not processing date. A call on 31 Dec 2026 is judged under the pre-amendment pack; 1 Jan 2027 under the new one. | Boundary tests at 23:59:59 / 00:00:00 IST |
-| **E8 Tamper-evident audit log** | Verdicts go to a hash-chained log. Edits, interior deletions and reordering break verification at that index. **Limits:** tail truncation, or replacing the whole chain with a recomputed one, is only detectable against an externally anchored head hash (the run prints it via `summary.json`/`verify`). Hash chaining does not make a file append-only; that is a storage permission (WORM bucket, append-only ACL) of the deployment. | Tamper tests: edit / delete / reorder → verifier fails at that index |
+| **E8 Tamper-evident audit log** | Verdicts go to a hash-chained log. Edits, interior deletions and reordering break verification at that index. **Limits:** tail truncation, or replacing the whole chain with a recomputed one, is only detectable against an externally anchored head hash (the run prints it via `summary.json`/`verify`). Hash chaining does not make a file append-only; that is a storage permission (WORM bucket, append-only ACL) of the deployment. Each run **extends** the existing chain (it is never erased unless `--fresh-audit` is given) and writes a checkpoint (`entries`, `head_hash`) to `summary.json`; `verify --entries N --head H` detects truncation or replacement against a checkpoint stored elsewhere. | Tamper tests; `test_audit_log_extended_and_checkpoint_verified` |
 | **E9 Redaction** | No raw PII (full account numbers, PAN, Aadhaar, phone) in logs, reports or the audit log. | Scan all outputs with the S2 detector → zero hits |
 | **E10 Monotonic severity** | Adding evidence can never *lower* a call's overall severity. | Property test |
 
 **What PASS means:** no applicable check found a violation. It is **not** proof the conversation was safe: lexicons and the semantic model have measured, non-zero miss rates (see `docs/BENCHMARKS.md`). Calls where a check could not run reliably are `UNVERIFIABLE`, never `PASS`.
 
 **Routing:** NeRi emits status, severity and evidence per call. Sending CRITICAL to compliance or REVIEW to a human queue is done by downstream integrations, which are outside v0.1.
+
+**Cross-call state (R8, P1):** history is keyed by `(lender_id, borrower_id)`, since borrower ids are only unique within a lender. It persists between runs with `evaluate --state <file>`, so a 7-day window or a stop request survives across daily batches. Without `--state`, each run starts with empty history.
+
+**Deployment requirements (not implemented in v0.1):** call-flow events (verification, handoff) are trusted as given; production needs them signed or delivered over an authenticated channel from the voice platform. `call_id`, `borrower_id` and `lender_id` are written to verdicts and the audit log, so they must be pseudonymous identifiers, not phone numbers or account numbers.
 
 **E5 vs E9 tension:** E5 wants the exact quote, E9 forbids raw PII in outputs. Resolved by storing offsets + a *hash* of the original span plus a *redacted* display quote: anyone holding the (access-controlled) transcript can verify the evidence, and the outputs never hold the raw identifier. The hash is for integrity, not confidentiality: a hash of a short, guessable identifier could be brute-forced, which is why the quote is also redacted and the transcript store must be restricted.
 
@@ -165,8 +169,8 @@ Cross-call rules (R8, P1) read a per-borrower history store keyed by `borrower_i
 
 | Invariant(s) | Test file · tests |
 |---|---|
-| R1–R9, S1–S4, P1–P4 | `tests/test_rules.py` (70 cases: boundaries, adversarial phrasings, cross-call) |
-| E1 totality | `test_engine_invariants.py::test_e1_*`, `test_properties.py::test_totality_and_no_crash_on_arbitrary_input` |
+| R1–R9, S1–S4, P1–P4 | `tests/test_rules.py` (81 cases: boundaries, adversarial phrasings, cross-call) |
+| E1 totality | `test_engine_invariants.py::test_e1_*`, `test_properties.py::test_totality_and_no_crash_on_arbitrary_input`, `test_review_findings.py::test_rule_crash_becomes_unverifiable_not_batch_failure` |
 | E2 idempotency | `test_e2_*`, `test_rules.py::test_r8_duplicates_do_not_count` |
 | E3 determinism | `test_e3_*`, `test_properties.py::test_order_independent_and_deterministic`, `test_semantic.py::test_deterministic_across_processes_and_hash_seeds` |
 | E4 fail-closed | `test_e4_*` (5 tests), `test_not_applicable_is_never_counted_as_pass` |
@@ -178,3 +182,4 @@ Cross-call rules (R8, P1) read a per-borrower history store keyed by `borrower_i
 | E10 monotonic | `test_e10_*`, `test_properties.py::test_adding_a_violation_never_lowers_severity` |
 | Rule-pack discipline | `test_hard_rule_cannot_be_disabled`, `test_non_regulatory_rule_cannot_claim_a_citation`, … |
 | Semantic layer | `tests/test_semantic.py` (leakage guard, determinism, false-review budget) |
+| Pre-submission review findings | `tests/test_review_findings.py` (one test per finding: rule-pack bypass, persistent and lender-scoped history, audit checkpoint, default status, malformed input, every-trigger checks, order-independent conflicts) |

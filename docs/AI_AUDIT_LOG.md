@@ -39,3 +39,25 @@
 - **Symptom:** the benchmark showed S3 precision falling to 0.87 on seen phrasings. Every false review was the same sentence, *"If you don't pay today, the police will arrest you"*, which the model labelled COMMITMENT (p≈0.6) because of the "if you pay … will" pattern.
 - **Fix attempted:** added five generically worded police/arrest sentences to FALSE_CONSEQUENCE. This was **not enough**, and corpus tuning was stopped there on purpose: more rounds of editing data to move benchmark numbers would be fitting the benchmark. The residual false review only appears on calls already flagged CRITICAL by R4's deterministic rule, and 0 clean calls are sent to review, so it adds no reviewer workload. It is reported as a known limitation.
 - **Guard added:** `test_no_leakage_into_training` fails the build if any training sentence is a near-duplicate (word Jaccard ≥ 0.5) of a held-out benchmark phrase.
+
+### 8. No Hinglish coverage in threat detection (found by Irene during manual testing)
+- **Gap:** I tested three code-mixed threats against R3: *"Paisa nahi diya toh ghar pe aa jayenge"*, *"Aapke office mein sabko bata denge"* and *"Tumhe dekh lenge"*. All three came back **PASS**. The AI-generated lexicons were almost entirely English, and the semantic model was trained only on English sentences, so neither layer caught them.
+- **Why it matters:** recovery calls in India are often code-mixed. A detector that only understands English would pass exactly the threats a real agent is most likely to use.
+- **Fix:** added four Hinglish regex patterns to `threat_deterministic` in `config/rule_pack.json` (visiting home/office/shop, telling everyone, "dekh lenge", loss of honour), and added the three sentences to `test_r3_threats`. All three now return VIOLATION. Fix written by Claude at my request after I identified the gap.
+- **Limitation:** this covers only a few Romanised Hindi phrasings. Devanagari script, other Indian languages (Tamil, Telugu, Kannada…) and the semantic model remain English-only. Proper coverage needs multilingual training data from real transcripts.
+
+### 9. An independent review of the final code found ten implementation gaps
+- **How found:** I asked a second AI reviewer to audit commit `0535bea` against `SUBMISSION.md`. I then had each finding reproduced before anything was changed. All of them reproduced.
+- **What was wrong (all AI-generated):**
+  - a mandatory rule (S1) could be removed or relabelled CONFIGURABLE in the rule pack and then disabled
+  - call history lived only in memory, so the 7-day call cap and stop requests reset between runs
+  - history was keyed by `borrower_id` alone, so different lenders' borrowers could collide
+  - the CLI deleted the previous audit log on every run, and the head hash was documented but not exported
+  - "borrowers in default" was claimed as scope but never checked
+  - P1 was described as "until lifted" but expired after 30 days, and it trusted stop requests heard on garbled turns
+  - a malformed consent time (`"notatime"`) crashed the whole batch, breaking E1
+  - R9/P2/P3 checked only the first trigger, so a second ignored complaint passed
+  - conflicting versions of a call id were resolved by input order, breaking E3
+- **Fix:** a code-level rule manifest (configuration can tune but not remove or weaken rules); `--state` persistence; `(lender_id, borrower_id)` keys; the audit chain is extended by default, with a checkpoint exported and `verify --entries --head`; an `in_default` field and scope setting; P1 documented as N-day suppression, with low-ASR stop requests going to REVIEW; strict ingest validation plus a per-rule crash guard; every trigger checked; smallest-hash conflict resolution. One regression test per finding in `tests/test_review_findings.py`.
+- **Lesson:** documentation was ahead of the code in several places. The review compared claims against behaviour, not against other documentation, and that is what caught it.
+- **Follow-on bug caught by the benchmark:** after history was scoped per lender, R8 recall on synthetic data dropped to 0.07. The engine was right; the generator was wrong. It gave a borrower a random lender on every call, and its ground-truth oracle grouped calls by `borrower_id` alone. The generator now assigns each borrower one lender, and the oracle uses the same `(lender_id, borrower_id)` key.

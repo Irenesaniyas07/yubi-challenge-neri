@@ -59,3 +59,29 @@ def verify(path: str | Path) -> tuple[bool, int]:
     """Returns (ok, index_of_first_bad_entry or -1)."""
     ok, bad, _, _ = _scan(Path(path))
     return ok, bad
+
+
+def head(path: str | Path) -> tuple[int, str]:
+    """(number of entries, hash of the last entry). Store this OUTSIDE the log (ticket, email,
+    WORM bucket): it is what makes tail truncation and whole-chain replacement detectable."""
+    ok, bad, n, last = _scan(Path(path))
+    if not ok:
+        raise ValueError(f"audit log corrupt at entry {bad}")
+    return n, last
+
+
+def verify_against(path: str | Path, entries: int, head_hash: str) -> tuple[bool, str]:
+    """Check the chain AND that it still contains the anchored checkpoint (entries, head_hash)."""
+    ok, bad, n, _ = _scan(Path(path))
+    if not ok:
+        return False, f"chain broken at entry {bad}"
+    if n < entries:
+        return False, f"log truncated: {n} entries, checkpoint expects at least {entries}"
+    prev = GENESIS
+    with Path(path).open(encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if i == entries - 1:
+                got = json.loads(line)["hash"]
+                return (True, "matches checkpoint") if got == head_hash else \
+                    (False, f"entry {i} hash differs from checkpoint: chain was replaced")
+    return (entries == 0 and head_hash == GENESIS), "empty checkpoint"

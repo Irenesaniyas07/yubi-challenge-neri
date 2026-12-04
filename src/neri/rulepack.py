@@ -20,6 +20,17 @@ CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 from .models import Severity
 
 BASES = {"REGULATORY", "SECURITY", "POLICY"}
+
+# Code-level manifest: the configuration cannot remove a rule, relabel its basis or weaken its
+# enforcement. A rule pack may only tune parameters, lexicons and (for CONFIGURABLE rules) enabled.
+MANIFEST: dict[str, tuple[str, str]] = {
+    "R1": ("REGULATORY", "HARD"), "R2": ("REGULATORY", "HARD"), "R3": ("REGULATORY", "HARD"),
+    "R4": ("REGULATORY", "HARD"), "R5": ("REGULATORY", "HARD"), "R6": ("REGULATORY", "PARAMETERISED"),
+    "R7": ("REGULATORY", "HARD"), "R8": ("REGULATORY", "PARAMETERISED"), "R9": ("REGULATORY", "PARAMETERISED"),
+    "S1": ("SECURITY", "HARD"), "S2": ("SECURITY", "HARD"), "S3": ("SECURITY", "HARD"), "S4": ("SECURITY", "HARD"),
+    "P1": ("POLICY", "CONFIGURABLE"), "P2": ("POLICY", "CONFIGURABLE"), "P3": ("POLICY", "CONFIGURABLE"),
+    "P4": ("POLICY", "CONFIGURABLE"),
+}
 ENFORCEMENTS = {"HARD", "PARAMETERISED", "CONFIGURABLE"}
 
 
@@ -54,6 +65,7 @@ class RulePack:
     rules: tuple[RuleSpec, ...]
     semantic: IntentModel | None = None
     semantic_threshold: float = 0.5
+    require_default_status: bool = False
 
     def rule(self, rid: str) -> RuleSpec:
         for r in self.rules:
@@ -134,6 +146,19 @@ def load_rule_pack(source: str | Path | dict, base_dir: str | Path | None = None
             raise RulePackError("semantic threshold must be in (0, 1)")
         model = load_model(str(corpus))
 
+    ids = {r.id for r in rules}
+    missing = sorted(set(MANIFEST) - ids)
+    if missing:
+        raise RulePackError(f"rule pack omits mandatory rules: {missing}")
+    unknown = sorted(ids - set(MANIFEST))
+    if unknown:
+        raise RulePackError(f"rule pack defines rules with no implementation: {unknown}")
+    for r in rules:
+        want = MANIFEST[r.id]
+        if (r.basis, r.enforcement) != want:
+            raise RulePackError(f"{r.id}: basis/enforcement must be {want[0]}/{want[1]}, got {r.basis}/{r.enforcement}")
+    scope = raw.get("scope") or {}
+
     return RulePack(
         version=str(raw["version"]),
         regulator_tz=raw.get("regulator_tz", "Asia/Kolkata"),
@@ -144,4 +169,5 @@ def load_rule_pack(source: str | Path | dict, base_dir: str | Path | None = None
         rules=tuple(rules),
         semantic=model,
         semantic_threshold=thr,
+        require_default_status=bool(scope.get("require_default_status", False)),
     )

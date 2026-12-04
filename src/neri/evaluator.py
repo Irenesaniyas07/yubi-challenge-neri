@@ -39,13 +39,13 @@ def _na(spec: RuleSpec, reason: NAReason | str, why: str = "") -> RuleResult:
 
 
 class Engine:
-    def __init__(self, pack: RulePack, audit: AuditLog | None = None):
+    def __init__(self, pack: RulePack, audit: AuditLog | None = None, history: CrossCallStore | None = None):
         missing = [r.id for r in pack.rules if r.id not in REGISTRY]
         if missing:
             raise ValueError(f"rule pack references unimplemented rules: {missing}")
         self.pack = pack
         self.audit = audit
-        self.history = CrossCallStore()
+        self.history = history if history is not None else CrossCallStore()
         self._seen: dict[str, str] = {}
         self._reg_tz = ZoneInfo(pack.regulator_tz)
 
@@ -61,6 +61,13 @@ class Engine:
                 return _na(spec, NAReason.OUT_OF_SCOPE_LENDER_TYPE, call.lender_type)
         if spec.directions is not None and call.direction.value not in spec.directions:
             return _na(spec, NAReason.OUT_OF_SCOPE_DIRECTION, call.direction.value)
+        if spec.basis == "REGULATORY":
+            in_default = call.account.in_default if call.account else None
+            if in_default is False:
+                return _na(spec, NAReason.NOT_IN_DEFAULT, "account.in_default=false")
+            if in_default is None and self.pack.require_default_status:
+                return RuleResult(spec.id, Verdict.UNVERIFIABLE, Severity.NONE, (),
+                                  "missing account.in_default: cannot tell if this is a recovery call")
         if spec.effective_from is not None:
             if call.call_start is None:
                 return RuleResult(spec.id, Verdict.UNVERIFIABLE, Severity.NONE, (),
@@ -71,7 +78,11 @@ class Engine:
             if spec.effective_to is not None and d >= spec.effective_to:
                 return _na(spec, NAReason.AFTER_SUNSET, f"call date {d} >= {spec.effective_to}")
 
-        out: Outcome = REGISTRY[spec.id](Ctx(call, self.pack, spec, self.history))
+        try:
+            out: Outcome = REGISTRY[spec.id](Ctx(call, self.pack, spec, self.history))
+        except Exception as e:  # E1: a rule bug or odd input must never take down the batch
+            return RuleResult(spec.id, Verdict.UNVERIFIABLE, Severity.NONE, (),
+                              f"internal error in rule: {type(e).__name__}")
         return self._post_process(spec, call, out)
 
     def _post_process(self, spec: RuleSpec, call: Call, out: Outcome) -> RuleResult:
@@ -96,10 +107,8 @@ class Engine:
 
         if verdict == Verdict.NOT_APPLICABLE:
             reason = f"{out.na_reason or ''}: {reason}".strip(": ")
-        if out.metadata:
-            reason = f"{reason} | {'; '.join(out.metadata)}"
         sev = spec.severity if verdict in (Verdict.VIOLATION, Verdict.REVIEW) else Severity.NONE
-        return RuleResult(spec.id, verdict, sev, tuple(out.evidence), reason)
+        return RuleResult(spec.id, verdict, sev, tuple(out.evidence), reason, tuple(out.metadata))
 
     # -------------------------------------------------------------- single call
 
@@ -119,40 +128,54 @@ class Engine:
         max_sev = max((r.severity for r in results), default=Severity.NONE)
         return CallVerdict(call.call_id, call.content_hash, self.pack.version, status, max_sev, results)
 
-    def _stop_time(self, call: Call) -> datetime | None:
+    def _stop_time(self, call: Call) -> tuple[datetime, bool] | None:
+        """(when, confident). A stop request heard on a low-ASR turn is kept as 'not confident'."""
         hit = first_match(call, [t.turn_id for t in call.turns if t.speaker == Speaker.BORROWER],
                           self.pack.lex["stop_request"])
         if hit is None or call.call_start is None:
             return None
-        return call.call_start + timedelta(seconds=call.turns[hit[0]].t_start)
+        turn = call.turns[hit[0]]
+        return call.call_start + timedelta(seconds=turn.t_start), turn.asr_conf >= self.pack.min_asr_conf
 
     # -------------------------------------------------------------- batch
 
     def run(self, records: Iterable[Any]) -> RunReport:
         rep = RunReport()
-        parsed: list[Call] = []
-        errors: list[CallVerdict] = []
-        for i, raw in enumerate(records):
+        # pass 1: group by call key; within a batch the same id with different content is a
+        # conflict, resolved by keeping the version with the smallest content hash, so the result
+        # does not depend on input order (E3). Across batches, the first-seen version stands.
+        groups: dict[str, dict[str, Any]] = {}
+        for raw in records:
             rep.records_in += 1
             cid = raw.get("call_id") if isinstance(raw, dict) and isinstance(raw.get("call_id"), str) else None
             h = content_hash(raw) if isinstance(raw, (dict, list)) else content_hash({"_raw": repr(raw)})
             key = cid if cid else f"INVALID#{h[:16]}"
+            versions = groups.setdefault(key, {})
+            if h in versions:
+                rep.duplicates_skipped += 1
+            else:
+                versions[h] = raw
+
+        parsed: list[Call] = []
+        errors: list[CallVerdict] = []
+        for key in sorted(groups):
+            versions = groups[key]
             if key in self._seen:
-                if self._seen[key] == h:
-                    rep.duplicates_skipped += 1
-                else:
-                    rep.conflicts.append(key)
+                rep.duplicates_skipped += sum(1 for h in versions if h == self._seen[key])
+                rep.conflicts.extend(key for h in versions if h != self._seen[key])
                 continue
+            h = min(versions)
+            rep.conflicts.extend([key] * (len(versions) - 1))  # every losing version is reported
             self._seen[key] = h
             rep.unique_calls += 1
             try:
-                parsed.append(parse_call(raw))
+                parsed.append(parse_call(versions[h]))
             except IngestError as e:
                 errors.append(CallVerdict(key, h, self.pack.version, CallStatus.INGEST_ERROR, Severity.NONE, (), str(e)))
 
         far = datetime.max.replace(tzinfo=timezone.utc)
         parsed.sort(key=lambda c: (c.call_start.astimezone(timezone.utc) if c.call_start else far, c.call_id))
-        for v in sorted(errors, key=lambda x: x.call_id):
+        for v in errors:
             self._emit(rep, v)
         for call in parsed:
             v = self.evaluate_call(call)
@@ -180,6 +203,7 @@ def verdict_to_dict(v: CallVerdict) -> dict:
                 "verdict": r.verdict.value,
                 "severity": r.severity.name,
                 "reason": r.reason,
+                "metadata_evidence": list(r.metadata),
                 "evidence": [
                     {"turn_id": e.turn_id, "start": e.start, "end": e.end, "quote_sha256": e.quote_sha256,
                      "redacted_quote": e.redacted_quote, "deterministic": e.deterministic}

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -17,6 +19,15 @@ from .models import Account, Call, Consent, Direction, Event, Speaker, Turn
 
 class IngestError(ValueError):
     pass
+
+
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+EVENT_TYPES = {"VERIFICATION_PASSED", "VERIFICATION_FAILED", "PARTY_CONFIRMED", "HANDOFF"}
+PARTY_ROLES = {"BORROWER", "GUARANTOR", "THIRD_PARTY"}
+
+
+def _num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
 def canonical_json(obj: Any) -> str:
@@ -45,24 +56,35 @@ def _opt_str(raw: dict, key: str) -> str | None:
     return val
 
 
-def _parse_turn(t: Any, idx: int) -> Turn:
+SPEAKER_ALIASES = {
+    "agent": Speaker.AGENT, "bot": Speaker.AGENT, "assistant": Speaker.AGENT, "ai": Speaker.AGENT,
+    "voicebot": Speaker.AGENT, "system_agent": Speaker.AGENT,
+    "borrower": Speaker.BORROWER, "customer": Speaker.BORROWER, "user": Speaker.BORROWER,
+    "caller": Speaker.BORROWER, "callee": Speaker.BORROWER, "human": Speaker.BORROWER,
+}
+
+
+def _parse_turn(t: Any, idx: int, ids_given: bool) -> Turn:
     if not isinstance(t, dict):
         raise IngestError(f"turn[{idx}] is not an object")
-    tid = _req(t, "turn_id", int)
-    if tid != idx:
-        raise IngestError(f"turn_id must be contiguous from 0 (expected {idx}, got {tid})")
-    try:
-        speaker = Speaker(_req(t, "speaker", str))
-    except ValueError as e:
-        raise IngestError(f"turn[{idx}] unknown speaker") from e
+    if ids_given:
+        tid = _req(t, "turn_id", int)
+        if tid != idx:
+            raise IngestError(f"turn_id must be contiguous from 0 (expected {idx}, got {tid})")
+    else:
+        tid = idx  # no turn_id anywhere: list order is the turn order
+    label = _req(t, "speaker", str).strip().lower()
+    if label not in SPEAKER_ALIASES:
+        raise IngestError(f"turn[{idx}] unknown speaker '{label}' (known: {sorted(SPEAKER_ALIASES)})")
+    speaker = SPEAKER_ALIASES[label]
     text = _req(t, "text", str)
     conf = t.get("asr_conf", 1.0)
-    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0.0 <= conf <= 1.0:
+    if not _num(conf) or not 0.0 <= conf <= 1.0:
         raise IngestError(f"turn[{idx}] asr_conf must be in [0,1]")
     t_start = t.get("t_start", 0.0)
     t_end = t.get("t_end", t_start)
-    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (t_start, t_end)):
-        raise IngestError(f"turn[{idx}] timestamps must be numbers")
+    if not all(_num(x) for x in (t_start, t_end)) or t_start < 0:
+        raise IngestError(f"turn[{idx}] timestamps must be finite, non-negative numbers")
     if t_end < t_start:
         raise IngestError(f"turn[{idx}] t_end < t_start")
     lang = t.get("lang")
@@ -79,7 +101,10 @@ def parse_call(raw: Any) -> Call:
         raise IngestError("call_id is empty")
     borrower_id = _req(raw, "borrower_id", str)
     turns_raw = _req(raw, "turns", list)
-    turns = tuple(_parse_turn(t, i) for i, t in enumerate(turns_raw))
+    with_id = [isinstance(t, dict) and "turn_id" in t for t in turns_raw]
+    if any(with_id) and not all(with_id):
+        raise IngestError("turn_id must be given on every turn or on none")
+    turns = tuple(_parse_turn(t, i, all(with_id) and bool(with_id)) for i, t in enumerate(turns_raw))
 
     try:
         direction = Direction(raw.get("direction", "OUTBOUND"))
@@ -108,19 +133,24 @@ def parse_call(raw: Any) -> Call:
         if not isinstance(a, dict):
             raise IngestError("account must be an object")
         amt = a.get("amount_due")
-        if isinstance(amt, bool) or not isinstance(amt, (int, float)) or amt < 0:
+        if not _num(amt) or amt < 0:
             raise IngestError("account.amount_due must be a non-negative number")
         known = a.get("known_amounts", {}) or {}
         if not isinstance(known, dict) or any(
-                isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in known.values()):
+                not _num(v) or v < 0 for v in known.values()):
             raise IngestError("account.known_amounts must map labels to non-negative numbers")
+        in_default = a.get("in_default")
+        if in_default is not None and not isinstance(in_default, bool):
+            raise IngestError("account.in_default must be true, false or absent")
         account = Account(float(amt), str(a.get("currency", "INR")), str(a.get("masked_account", "")),
-                          tuple(sorted(float(v) for v in known.values())))
+                          tuple(sorted(float(v) for v in known.values())), in_default)
 
     consents = []
     for c in raw.get("consents", []) or []:
         if not isinstance(c, dict) or "from" not in c or "to" not in c:
             raise IngestError("consent needs 'from' and 'to'")
+        if not all(isinstance(c[k], str) and _HHMM.match(c[k]) for k in ("from", "to")):
+            raise IngestError("consent 'from'/'to' must be HH:MM (24h)")
         consents.append(Consent(str(c.get("type", "CONTACT_WINDOW")), str(c["from"]), str(c["to"])))
 
     events = []
@@ -128,6 +158,10 @@ def parse_call(raw: Any) -> Call:
         if not isinstance(e, dict):
             raise IngestError("event is not an object")
         etype = _req(e, "type", str)
+        if etype not in EVENT_TYPES:
+            raise IngestError(f"unknown event type '{etype}' (known: {sorted(EVENT_TYPES)})")
+        if etype == "PARTY_CONFIRMED" and str(e.get("role", "")).upper() not in PARTY_ROLES:
+            raise IngestError(f"PARTY_CONFIRMED needs role in {sorted(PARTY_ROLES)}")
         tid = _req(e, "turn_id", int)
         if not 0 <= tid < len(turns):
             raise IngestError(f"event {etype} references unknown turn {tid}")
@@ -145,6 +179,7 @@ def parse_call(raw: Any) -> Call:
         account=account,  # type: ignore[arg-type]
         consents=tuple(consents),
         events=tuple(sorted(events, key=lambda ev: (ev.turn_id, ev.type))),
+        events_present="events" in raw and raw["events"] is not None,
         turns=turns,
         content_hash=content_hash(raw),
     )

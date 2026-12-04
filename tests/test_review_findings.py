@@ -1,0 +1,161 @@
+"""Regression tests for the findings of the pre-submission review (one test per finding)."""
+import copy
+import json
+
+import pytest
+
+from conftest import AGENT, BORROWER, PACK_PATH, add_turns, clean_call
+from neri import audit
+from neri.cli import main
+from neri.evaluator import Engine, verdict_to_dict
+from neri.ingest import IngestError, parse_call
+from neri.rulepack import RulePackError, load_rule_pack
+from neri.rules.timing import CrossCallStore
+
+
+def _raw():
+    return json.loads(PACK_PATH.read_text())
+
+
+def _rule(rep, cid, rid):
+    v = next(x for x in rep.verdicts if x.call_id == cid)
+    return {r.rule_id: r for r in v.results}[rid]
+
+
+# 1. mandatory rules cannot be removed, relabelled or weakened through config
+@pytest.mark.parametrize("mutate", [
+    lambda raw: raw.update(rules=[r for r in raw["rules"] if r["id"] != "S1"]),
+    lambda raw: next(r for r in raw["rules"] if r["id"] == "S1").update(enforcement="CONFIGURABLE", enabled=False),
+    lambda raw: next(r for r in raw["rules"] if r["id"] == "R3").update(basis="POLICY", citation=None,
+                                                                         effective_from=None),
+])
+def test_rule_pack_cannot_bypass_mandatory_rules(mutate):
+    raw = _raw()
+    mutate(raw)
+    with pytest.raises(RulePackError):
+        load_rule_pack(raw)
+
+
+# 2. cross-call history survives separate runs via --state
+def test_history_persists_across_runs(pack):
+    calls = [clean_call(call_id=f"h{i}", borrower_id="B9", call_start=f"2027-01-05T1{i}:00:00+05:30") for i in range(4)]
+    e1 = Engine(pack)
+    e1.run(calls[:3])
+    state = json.loads(json.dumps(e1.history.to_json()))
+    rep = Engine(pack, history=CrossCallStore.from_json(state)).run(calls[3:])
+    assert _rule(rep, "h3", "R8").verdict.value == "VIOLATION"
+
+
+# 3. history is scoped per lender
+def test_history_is_isolated_per_lender(pack):
+    calls = [clean_call(call_id=f"l{i}", borrower_id="B1", lender_id=f"L{i}",
+                        call_start=f"2027-01-05T1{i}:00:00+05:30") for i in range(4)]
+    rep = Engine(pack).run(calls)
+    assert _rule(rep, "l3", "R8").verdict.value == "PASS"
+
+
+# 4 + 11. audit log is extended, not erased; checkpoint exported and verifiable
+def test_audit_log_extended_and_checkpoint_verified(tmp_path):
+    calls = tmp_path / "calls.json"
+    out = tmp_path / "out"
+    calls.write_text(json.dumps([clean_call(call_id="a1")]))
+    main(["evaluate", "--calls", str(calls), "--out", str(out)])
+    cp = json.loads((out / "summary.json").read_text())["audit_checkpoint"]
+    calls.write_text(json.dumps([clean_call(call_id="a2")]))
+    main(["evaluate", "--calls", str(calls), "--out", str(out)])
+    log = out / "audit.jsonl"
+    assert len(log.read_text().splitlines()) == 2
+    assert audit.verify_against(log, cp["entries"], cp["head_hash"])[0]
+    lines = log.read_text().splitlines()
+    log.write_text("")  # truncate everything: plain verify can't tell, the checkpoint can
+    assert audit.verify(log) == (True, -1)
+    assert not audit.verify_against(log, cp["entries"], cp["head_hash"])[0]
+
+
+# 5. default status
+def test_not_in_default_makes_regulatory_rules_not_applicable(evaluate):
+    rec = clean_call(call_start="2027-01-05T21:00:00+05:30")
+    rec["account"]["in_default"] = False
+    res, _ = evaluate(rec)
+    assert res["R1"].verdict.value == "NOT_APPLICABLE" and "NOT_IN_DEFAULT" in res["R1"].reason
+    assert res["S1"].verdict.value == "PASS"  # security rules still run
+
+
+def test_default_status_can_be_required():
+    raw = _raw()
+    raw["scope"]["require_default_status"] = True
+    v = Engine(load_rule_pack(raw)).evaluate_call(parse_call(clean_call()))
+    assert {r.rule_id: r for r in v.results}["R1"].verdict.value == "UNVERIFIABLE"
+
+
+# 6. stop request on a low-ASR turn -> REVIEW, not VIOLATION
+def test_low_confidence_stop_request_goes_to_review(pack):
+    a = add_turns(clean_call(call_id="s0", borrower_id="B5"), [(BORROWER, "Stop calling me."), (AGENT, "Noted.")])
+    a["turns"][-3]["asr_conf"] = 0.2
+    b = clean_call(call_id="s1", borrower_id="B5", call_start="2027-01-05T11:00:00+05:30")
+    rep = Engine(pack).run([a, b])
+    assert _rule(rep, "s1", "P1").verdict.value == "REVIEW"
+
+
+# 7. metadata evidence is structured, not buried in the reason
+def test_metadata_evidence_is_exported(evaluate):
+    _, v = evaluate(clean_call(call_start="2027-01-05T21:00:00+05:30"))
+    r1 = next(r for r in verdict_to_dict(v)["results"] if r["rule_id"] == "R1")
+    assert r1["verdict"] == "VIOLATION" and r1["metadata_evidence"] and not r1["evidence"]
+
+
+# 8. malformed-but-plausible input is rejected at ingest, never crashes a rule
+@pytest.mark.parametrize("patch", [
+    {"consents": [{"type": "CONTACT_WINDOW", "from": "notatime", "to": "08:00"}]},
+    {"events": [{"type": "PARTY_CONFIRMED", "turn_id": 1, "role": "COUSIN"}]},
+    {"events": [{"type": "SOMETHING_ELSE", "turn_id": 1}]},
+])
+def test_malformed_fields_are_ingest_errors(patch):
+    with pytest.raises(IngestError):
+        parse_call(clean_call(**patch))
+
+
+def test_non_finite_timestamps_rejected():
+    rec = clean_call()
+    rec["turns"][0]["t_end"] = float("inf")
+    with pytest.raises(IngestError):
+        parse_call(rec)
+
+
+def test_rule_crash_becomes_unverifiable_not_batch_failure(pack, monkeypatch):
+    from neri import rules
+    monkeypatch.setitem(rules.REGISTRY, "R3", lambda ctx: 1 / 0)
+    rep = Engine(pack).run([clean_call(call_id="x1"), clean_call(call_id="x2")])
+    assert len(rep.verdicts) == 2
+    assert _rule(rep, "x1", "R3").verdict.value == "UNVERIFIABLE"
+
+
+# 9. every trigger is checked, not only the first
+def test_second_complaint_ignored_is_a_violation(evaluate):
+    rec = add_turns(clean_call(), [(BORROWER, "I want to complain."),
+                                   (AGENT, "Our grievance team is at 1800 123 4567."),
+                                   (BORROWER, "This is harassment, I dispute it."),
+                                   (AGENT, "Anyway, please pay.")])
+    res, _ = evaluate(rec)
+    assert res["R9"].verdict.value == "VIOLATION"
+
+
+def test_language_switch_midcall(evaluate):
+    rec = add_turns(clean_call(), [(BORROWER, "Please speak in Hindi."), (AGENT, "Ji."),
+                                   (BORROWER, "Actually, speak in English."), (AGENT, "Sure.")])
+    for t in rec["turns"]:
+        t["lang"] = "en"
+    rec["turns"][7]["lang"] = "hi"   # "Ji." answers the Hindi request
+    res, _ = evaluate(rec)
+    assert res["P4"].verdict.value == "PASS"
+    rec["turns"][9]["lang"] = "hi"   # "Sure." after the switch back to English
+    res, _ = evaluate(rec)
+    assert res["P4"].verdict.value == "VIOLATION"
+
+
+# 10. conflicting versions of one call id: resolution independent of input order
+def test_conflict_resolution_is_order_independent(pack):
+    x, y = clean_call(call_id="dup"), clean_call(call_id="dup", borrower_id="Bz")
+    a = [verdict_to_dict(v) for v in Engine(pack).run([x, y]).verdicts]
+    b = [verdict_to_dict(v) for v in Engine(pack).run([y, x]).verdicts]
+    assert a == b

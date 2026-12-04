@@ -44,27 +44,55 @@ def r1_contact_window(ctx: Ctx) -> Outcome:
 
 
 class CrossCallStore:
-    """Per-borrower history used by R8 and P1. The engine feeds calls in (call_start, call_id)
-    order, so results do not depend on input order (E3), and skips duplicates (E2)."""
+    """Per-(lender, borrower) history used by R8 and P1.
+
+    Keyed by (lender_id, borrower_id): borrower ids are only unique inside one lender.
+    The engine feeds calls in (call_start, call_id) order and skips duplicates (E2, E3).
+    `to_json` / `from_json` persist it between runs (CLI `--state`), so a 7-day window or a
+    stop request survives across daily batches.
+    """
 
     def __init__(self) -> None:
-        self.outbound: dict[str, list[tuple[datetime, str]]] = {}
-        self.stops: dict[str, list[tuple[datetime, str]]] = {}
+        self.outbound: dict[tuple[str, str], list[tuple[datetime, str]]] = {}
+        self.stops: dict[tuple[str, str], list[tuple[datetime, str, bool]]] = {}
 
-    def record(self, call, stop_at: datetime | None) -> None:
+    @staticmethod
+    def key(call) -> tuple[str, str]:
+        return (call.lender_id, call.borrower_id)
+
+    def record(self, call, stop: tuple[datetime, bool] | None) -> None:
         if call.call_start is None:
             return
+        k = self.key(call)
         if call.direction.value == "OUTBOUND":
-            self.outbound.setdefault(call.borrower_id, []).append((call.call_start, call.call_id))
-        if stop_at is not None:
-            self.stops.setdefault(call.borrower_id, []).append((stop_at, call.call_id))
+            self.outbound.setdefault(k, []).append((call.call_start, call.call_id))
+        if stop is not None:
+            self.stops.setdefault(k, []).append((stop[0], call.call_id, stop[1]))
+
+    def to_json(self) -> dict:
+        enc = lambda k: f"{k[0]}\u241f{k[1]}"  # unit-separator join, safe for ids
+        return {
+            "version": 1,
+            "outbound": {enc(k): [[t.isoformat(), c] for t, c in sorted(v)] for k, v in sorted(self.outbound.items())},
+            "stops": {enc(k): [[t.isoformat(), c, ok] for t, c, ok in sorted(v)] for k, v in sorted(self.stops.items())},
+        }
+
+    @classmethod
+    def from_json(cls, data: dict) -> "CrossCallStore":
+        st = cls()
+        dec = lambda s: tuple(s.split("\u241f", 1))
+        for k, rows in data.get("outbound", {}).items():
+            st.outbound[dec(k)] = [(datetime.fromisoformat(t), c) for t, c in rows]
+        for k, rows in data.get("stops", {}).items():
+            st.stops[dec(k)] = [(datetime.fromisoformat(t), c, bool(ok)) for t, c, ok in rows]
+        return st
 
 
 def r8_excessive_calling(ctx: Ctx) -> Outcome:
     c = ctx.call
     if c.call_start is None:
         return Outcome(Verdict.UNVERIFIABLE, reason="missing call_start")
-    prior = ctx.history.outbound.get(c.borrower_id, [])
+    prior = ctx.history.outbound.get(ctx.history.key(c), [])
     day = [cid for ts, cid in prior if c.call_start - timedelta(hours=24) < ts <= c.call_start] + [c.call_id]
     week = [cid for ts, cid in prior if c.call_start - timedelta(days=7) < ts <= c.call_start] + [c.call_id]
     if len(day) > ctx.p["max_per_24h"]:
@@ -81,8 +109,14 @@ def p1_stop_calling(ctx: Ctx) -> Outcome:
     if c.call_start is None:
         return Outcome(Verdict.UNVERIFIABLE, reason="missing call_start")
     horizon = timedelta(days=ctx.p["suppression_days"])
-    for ts, cid in ctx.history.stops.get(c.borrower_id, []):
+    uncertain = None
+    for ts, cid, confident in ctx.history.stops.get(ctx.history.key(c), []):
         if ts < c.call_start <= ts + horizon:
-            return Outcome(Verdict.VIOLATION, metadata=[f"stop_requested_in={cid}", f"stop_at={ts.isoformat()}"],
-                           reason="outbound call placed while a stop-calling request was active")
+            if confident:
+                return Outcome(Verdict.VIOLATION, metadata=[f"stop_requested_in={cid}", f"stop_at={ts.isoformat()}"],
+                               reason=f"outbound call within {ctx.p['suppression_days']} days of a stop-calling request")
+            uncertain = uncertain or cid
+    if uncertain:  # the stop request was heard on a low-ASR-confidence turn: a human must check
+        return Outcome(Verdict.REVIEW, metadata=[f"possible_stop_request_in={uncertain}"],
+                       reason="possible stop-calling request on a low-confidence turn")
     return Outcome(Verdict.PASS, reason="no active stop request")

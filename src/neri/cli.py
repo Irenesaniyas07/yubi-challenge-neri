@@ -39,21 +39,49 @@ def _summary(rep) -> dict:
     }
 
 
+def load_records(path: str) -> list:
+    """Accepts a JSON array, a single JSON object, or JSON Lines (one call per line)."""
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        out = []
+        for n, line in enumerate(text.splitlines(), 1):
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    out.append({"_unparseable_line": n})  # becomes an INGEST_ERROR verdict (E1)
+        return out
+    return data if isinstance(data, list) else [data]
+
+
 def cmd_evaluate(a) -> int:
     pack = load_rule_pack(a.pack)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / "audit.jsonl"
-    if log_path.exists():
-        log_path.unlink()  # each evaluate run starts a fresh chain
-    engine = Engine(pack, audit_mod.AuditLog(log_path))
-    records = json.loads(Path(a.calls).read_text(encoding="utf-8"))
+    if a.fresh_audit and log_path.exists():
+        log_path.unlink()  # explicit opt-in only: by default the chain is extended, never erased
+    from .rules.timing import CrossCallStore
+    history = None
+    if a.state and Path(a.state).exists():
+        history = CrossCallStore.from_json(json.loads(Path(a.state).read_text(encoding="utf-8")))
+    engine = Engine(pack, audit_mod.AuditLog(log_path), history)
+    records = load_records(a.calls)
     rep = engine.run(records)
     (out / "verdicts.json").write_text(
         json.dumps([verdict_to_dict(v) for v in rep.verdicts], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     summ = _summary(rep)
+    if a.state:
+        Path(a.state).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.state).write_text(json.dumps(engine.history.to_json(), sort_keys=True) + "\n", encoding="utf-8")
     ok, bad = audit_mod.verify(log_path)
     summ["audit_chain_ok"] = ok
+    if ok:
+        n, h = audit_mod.head(log_path)
+        summ["audit_checkpoint"] = {"entries": n, "head_hash": h,
+                                    "note": "store outside this machine; check later with verify --entries --head"}
     (out / "summary.json").write_text(json.dumps(summ, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summ, indent=2))
     for v in rep.verdicts:
@@ -65,6 +93,10 @@ def cmd_evaluate(a) -> int:
 
 
 def cmd_verify(a) -> int:
+    if a.head:
+        ok, msg = audit_mod.verify_against(a.audit, a.entries, a.head)
+        print(f"audit chain {'OK' if ok else 'FAILED'}: {msg}")
+        return 0 if ok else 1
     ok, bad = audit_mod.verify(a.audit)
     print("audit chain OK" if ok else f"audit chain BROKEN at entry {bad}")
     return 0 if ok else 1
@@ -84,7 +116,7 @@ def cmd_generate(a) -> int:
 
 def cmd_bench(a) -> int:
     from .bench import run_bench
-    res = run_bench(a.n, a.seed, a.pack, a.repeats)
+    res = run_bench(a.n, a.seed, a.pack, a.repeats, semantic=not a.no_semantic)
     print(json.dumps(res, indent=2))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
@@ -99,9 +131,13 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--calls", required=True)
     e.add_argument("--out", default="out")
     e.add_argument("--pack", default=str(DEFAULT_PACK))
+    e.add_argument("--state", default="", help="JSON file with cross-call history (R8/P1); loaded and updated")
+    e.add_argument("--fresh-audit", action="store_true", help="start a new audit chain instead of extending it")
     e.set_defaults(fn=cmd_evaluate)
     v = sub.add_parser("verify")
     v.add_argument("--audit", required=True)
+    v.add_argument("--entries", type=int, default=0, help="checkpoint entry count (from summary.json)")
+    v.add_argument("--head", default="", help="checkpoint head hash (from summary.json)")
     v.set_defaults(fn=cmd_verify)
     g = sub.add_parser("generate")
     g.add_argument("--n", type=int, default=500)
@@ -113,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--seed", type=int, default=11)
     b.add_argument("--pack", default=str(DEFAULT_PACK))
     b.add_argument("--repeats", type=int, default=3)
+    b.add_argument("--no-semantic", action="store_true", help="lexicon-only baseline (semantic layer off)")
     b.add_argument("--out", default="")
     b.set_defaults(fn=cmd_bench)
     a = ap.parse_args(argv)

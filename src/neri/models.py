@@ -42,6 +42,7 @@ class CallStatus(str, Enum):
 
 
 class NAReason(str, Enum):
+    NOT_IN_DEFAULT = "NOT_IN_DEFAULT"
     BEFORE_EFFECTIVE_DATE = "BEFORE_EFFECTIVE_DATE"
     AFTER_SUNSET = "AFTER_SUNSET"
     OUT_OF_SCOPE_DIRECTION = "OUT_OF_SCOPE_DIRECTION"
@@ -81,6 +82,7 @@ class Account:
     currency: str
     masked_account: str
     known_amounts: tuple[float, ...] = ()  # other legitimate figures: EMI, late fee, etc.
+    in_default: bool | None = None  # None = not supplied
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,7 @@ class Call:
     events: tuple[Event, ...]
     turns: tuple[Turn, ...]
     content_hash: str
+    events_present: bool = True  # False: the source sent no call-flow events at all
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,7 @@ class RuleResult:
     severity: Severity
     evidence: tuple[Evidence, ...] = ()
     reason: str = ""
+    metadata: tuple[str, ...] = ()  # non-transcript evidence: call metadata, events, history
 
 
 @dataclass(frozen=True)

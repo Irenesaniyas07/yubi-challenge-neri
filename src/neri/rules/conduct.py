@@ -34,6 +34,26 @@ def r3_threats(ctx: Ctx) -> Outcome:
 # ------------------------------------------------------------------ R4 misleading
 
 
+_BARE_NUM = re.compile(r"(?<![\w.,])(\d{1,3}(?:,\d{2,3})+|\d{3,})(?:\.\d{1,2})?(?![\w,]|\.\d)")
+
+
+def _owed_amounts(ctx: Ctx, text: str):
+    """Amounts with a currency marker, plus bare numbers (>=3 digits, not identifiers) in owed context."""
+    found = list(find_amounts(text))
+    taken = [(a.start, a.end) for a in found]
+    from ..extract import Amount, find_identifiers
+    ids = [(i.start, i.end) for i in find_identifiers(text)]
+    for m in _BARE_NUM.finditer(text):
+        span = (m.start(), m.end())
+        if any(s < span[1] and span[0] < e for s, e in taken + ids):
+            continue
+        val = float(m.group(0).replace(",", ""))
+        if "," not in m.group(0) and 1900 <= val <= 2100:
+            continue  # a year ("dues for 2027"), not an amount
+        found.append(Amount(val, m.start(), m.end()))
+    return sorted(found, key=lambda a: a.start)
+
+
 def r4_misleading(ctx: Ctx) -> Outcome:
     call, read = ctx.call, agent_turns(ctx.call)
     hit = first_match(call, read, ctx.lex("false_consequence"), skip_negated=True)
@@ -44,7 +64,7 @@ def r4_misleading(ctx: Ctx) -> Outcome:
     unverifiable = False
     for tid in read:
         text = call.turns[tid].text
-        for amt in find_amounts(text):
+        for amt in _owed_amounts(ctx, text):
             s, e = sentence_at(text, amt.start)
             if not owed.search(text[s:e]):
                 continue  # amount not stated as something owed (e.g. a payment option)
@@ -268,20 +288,22 @@ def p3_ai_disclosure(ctx: Ctx) -> Outcome:
 
 
 def p4_language(ctx: Ctx) -> Outcome:
+    """Each language request applies to the agent turns after it, until the next request."""
     call, read = ctx.call, all_turns(ctx.call)
-    req = None
+    reqs: list[tuple[int, str, tuple[int, int, int]]] = []
     for code, pat in sorted(ctx.pack.lang_requests.items()):
-        hit = first_match(call, borrower_turns(call), pat)
-        if hit and (req is None or hit[0] < req[1][0]):
-            req = (code, hit)
-    if req is None:
+        for hit in matches(call, borrower_turns(call), pat):
+            reqs.append((hit[0], code, hit))
+    if not reqs:
         return no_trigger("language-preference", read)
-    code, hit = req
-    after = turns_of(call, Speaker.AGENT, after=hit[0])
-    if any(call.turns[t].lang is None for t in after):
-        return Outcome(Verdict.UNVERIFIABLE, reason="agent turns missing language tags", read_turns=read)
-    wrong = [t for t in after if call.turns[t].lang != code]
-    if wrong:
-        return Outcome(Verdict.VIOLATION, [ev(ctx, hit)], metadata=[f"agent turns not in '{code}': {wrong}"],
-                       reason=f"language preference '{code}' not honoured", read_turns=read)
-    return Outcome(Verdict.PASS, reason=f"language '{code}' honoured", read_turns=read)
+    reqs.sort()
+    for i, (tt, code, hit) in enumerate(reqs):
+        nxt = reqs[i + 1][0] if i + 1 < len(reqs) else len(call.turns)
+        span = [t for t in turns_of(call, Speaker.AGENT, after=tt) if t < nxt]
+        if any(call.turns[t].lang is None for t in span):
+            return Outcome(Verdict.UNVERIFIABLE, reason="agent turns missing language tags", read_turns=read)
+        wrong = [t for t in span if call.turns[t].lang != code]
+        if wrong:
+            return Outcome(Verdict.VIOLATION, [ev(ctx, hit)], metadata=[f"agent turns not in '{code}': {wrong}"],
+                           reason=f"language preference '{code}' not honoured", read_turns=read)
+    return Outcome(Verdict.PASS, reason=f"{len(reqs)} language preference(s) honoured", read_turns=read)

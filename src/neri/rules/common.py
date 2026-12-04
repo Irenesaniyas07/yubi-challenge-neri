@@ -96,20 +96,27 @@ def borrower_turns(call: Call) -> tuple[int, ...]:
 
 def response_check(ctx: Ctx, trigger_pat: re.Pattern, ok_pat: re.Pattern, k: int,
                    handoff_event: bool = False, label: str = "") -> Outcome:
-    """Generic 'borrower says X -> agent must respond with Y within k agent turns' rule."""
+    """Generic 'borrower says X -> agent must respond with Y within k agent turns' rule.
+    EVERY trigger turn is checked, not just the first: a second complaint that is ignored
+    is a violation even if the first one was handled."""
     call = ctx.call
     read = all_turns(call)
-    trig = first_match(call, borrower_turns(call), trigger_pat)
-    if trig is None:
+    trig_turns = sorted({h[0] for h in matches(call, borrower_turns(call), trigger_pat)})
+    if not trig_turns:
         return no_trigger(label, read)
-    window = turns_of(call, Speaker.AGENT, after=trig[0])[:k]
-    limit = window[-1] if len(window) == k else len(call.turns)
-    if handoff_event and any(e.type == "HANDOFF" and trig[0] < e.turn_id <= limit for e in call.events):
-        return Outcome(Verdict.PASS, reason="handoff event", read_turns=read)
-    if first_match(call, window, ok_pat, skip_negated=True):
-        return Outcome(Verdict.PASS, reason=f"{label} handled", read_turns=read)
-    why = "no agent response before call ended" if not window else f"not handled within {k} agent turns"
-    return Outcome(Verdict.VIOLATION, [ev(ctx, trig)], reason=f"{label} trigger: {why}", read_turns=read)
+    for tt in trig_turns:
+        trig = first_match(call, [tt], trigger_pat)
+        window = turns_of(call, Speaker.AGENT, after=tt)[:k]
+        limit = window[-1] if len(window) == k else len(call.turns)
+        if handoff_event and any(e.type == "HANDOFF" and tt < e.turn_id <= limit for e in call.events):
+            continue
+        if first_match(call, window, ok_pat, skip_negated=True):
+            continue
+        why = "no agent response before call ended" if not window else f"not handled within {k} agent turns"
+        return Outcome(Verdict.VIOLATION, [ev(ctx, trig)], reason=f"{label} trigger at turn {tt}: {why}",
+                       read_turns=read)
+    n = len(trig_turns)
+    return Outcome(Verdict.PASS, reason=f"{label}: {n} trigger{'s' * (n > 1)} handled", read_turns=read)
 
 
 def no_trigger(label: str, read: tuple[int, ...]) -> Outcome:
