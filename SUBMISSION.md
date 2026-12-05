@@ -3,7 +3,7 @@
 **Candidate Name:** Irene Saniya
 **Institution & Roll Identifier:** VIT Vellore | 23BAI0222
 **GitHub Repository Link:** https://github.com/Irenesaniyas07/yubi-challenge-neri
-**Target Commit Hash:** `<SHA>`
+**Target Commit Hash:** `b0074c0` (code freeze; the next commit only records this line)
 
 ## 1. Problem Definition
 Audit voice-agent calls, scoped to **recovery calls by commercial banks** (not SFB, Payments, RRB or LAB) to **borrowers in default**, under RBI/2026-27/223 (effective 1 Jan 2027). The input feed is contracted to hold only defaulted accounts; `in_default=false` removes a call from scope. Treating an AI agent as a "recovery agent" is my interpretation.
